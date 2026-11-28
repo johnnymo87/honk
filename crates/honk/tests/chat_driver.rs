@@ -4862,6 +4862,7 @@ async fn test_quote_through_honkd() {
             full: false,
             tag: None,
             quote_id: None,
+            notes: None,
         },
     )
     .await
@@ -5136,6 +5137,7 @@ async fn quote_real_session() {
         full: false,
         tag: std::env::var("HONK_QUOTE_TAG").ok(),
         quote_id: None,
+        notes: std::env::var("HONK_QUOTE_NOTES").ok(),
     };
     let started = std::time::Instant::now();
     let r = honk::tui::app::run_quote(url, secret, req)

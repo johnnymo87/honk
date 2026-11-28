@@ -180,6 +180,7 @@ Commands can be executed either from the `:` command line or by typing them dire
 | `/quote N` | `:quote N` | `/quote`'s trim over the last N replies instead, for when you already replied and bare `/quote` finds little. Any N works; asking for more replies than the session has quotes them all, saying how many. |
 | `/quote prev` | `:quote prev` | `/quote`'s trim over every reply since your previous prompt (the one before your last), the replies to both prompts included. With only one prompt of yours in the transcript it counts from that one, saying so. |
 | `/quote full` | `:quote full` | Any of the forms above untrimmed, with no model call: `/quote full` (since your last prompt), `/quote full N`, `/quote full prev`. `/quote all` is the same as `/quote full`. "Since your last prompt" starts with the reply to it: wakes, swarm messages, scheduled messages, prompts goose wrote and `/compact` (stall-watch sends those too) don't count as yours; a plain-text prompt another agent wrote, such as a launch prompt, does, since nothing marks it. There is no cap on how many replies any form picks: honkd reads the session's whole log, so every reply goose kept is there to quote. If you haven't spoken in the loaded transcript it falls back to the last 3 (the trimmed forms too), and if nothing has replied since your prompt it warns instead. |
+| `/quote` with notes | `:quote` with notes | Pass notes taken while reading to guide selection (as a **floor, not a ceiling**: every passage a note addresses is kept, and the model still selects everything else that needs you) and prefill answers under their matching `> ` blocks. Three ways to pass notes: (1) multi-line in the composer: `/quote [N\|prev]` followed by a newline and your notes; (2) inline separator on `/` or `:`: `/quote [N\|prev] -- <notes>`; (3) type notes in the composer while reading, then run `:quote [N\|prev] --` (plain `:quote` without `--` still keeps composer text as a draft below the quote). Notes bypass the 4000-byte short-circuit so short spans can still be prefilled. Any note that matches no kept passage is shown at the end under `# unmatched notes` so nothing is lost; cancelling, sending a prompt mid-trim, an error, or an older honkd that ignores `notes` preserves your notes. |
 | Quote format | | Every form loads replies into the composer, oldest first, each quoted with `> ` under a `# MM-DD HH:MM (trigger)` header, and maximizes the composer in normal mode. A turn counts only if the agent wrote reply text in it; thoughts, tool calls and the message that started the turn (a stall-watch wake, a swarm message, or your own prompt) are left out, and `/compact` turns are skipped. The trigger is `you`, `wake: <reason>`, `swarm: <sender>`, `scheduled`, `goose` (a prompt goose wrote itself), or `start`; `in progress` marks a reply still streaming. `/quote` replaces the composer; `:quote` keeps your draft below the quotes. No `/quote` form is sent upstream. |
 | `/yank` | `:yank` | Copy the text of the latest assistant message to the system clipboard via ANSI OSC 52 (refused if >100 KB base64). |
 | — | `:dump` | Write entire transcript to a temporary markdown file (`honk-dump-*.md`) and open in `$PAGER` or `$EDITOR` (defaults to `less -R`). |
@@ -314,15 +315,19 @@ a honkd that died mid-call is archived at the next start.
 
 ### `_honk/quote`
 
-`/quote`'s pick and trim, shared by honk chat and pigeon's Slack `/quote` (honk-9qf.31.7).
+`/quote`'s pick and trim, shared by honk chat and pigeon's Slack `/quote` (honk-9qf.31.7, .8).
 Request `{sessionId, pick: {kind: "since"} | {kind: "prev"} | {kind: "last", n}, full?, tag?,
-quoteId?}`. honkd reads the session's log (`<state>/sessions/<sid>.jsonl`) line by line, without
+quoteId?, notes?}`. honkd reads the session's log (`<state>/sessions/<sid>.jsonl`) line by line, without
 loading an idle session into goose, rebuilds the turns as honk chat's transcript would, picks
 the replies with the fallbacks above (only one prompt of yours: count from it; none: the last
 3), and unless `full`, trims them with one `_honk/oneshot` call per batch of about 100 KB,
-four at a time. A reply still streaming (the session is running) is marked in progress and
-never sent to the model. The last 16 fully good trim answers are remembered, so the same
-replies again cost nothing. `tag` names the session-tags tag the model calls are charged to;
+four at a time. When `notes` is non-empty (and `!full`), honkd bypasses the 4000-byte short-circuit,
+splits `notes` into numbered items sent to every batch, instructs the model to treat them as a floor
+(not a ceiling) and prefill answers under matching passages, and returns any notes that matched no
+kept passage in `unmatchedNotes` (including on `full`, empty, or trim-failure paths, so notes are
+never dropped). A reply still streaming (the session is running) is marked in progress and
+never sent to the model. The last 16 fully good trim answers are remembered (keyed on the batch
+prompts, which include `notes`), so the same replies+notes again cost nothing. `tag` names the session-tags tag the model calls are charged to;
 without it, a stall-watch coordinator's program (read from the working directory of a session honkd holds; a coordinator honkd has let go of is charged to its own tag), else the quoted session's tag. `never_spoke` and `one_prompt` are not returned today, since honkd falls back instead (counting from your only prompt, or the last 3 replies); a session with nothing to quote is `no_replies`. Use a fresh `quoteId` per request: a second request with the same id on the same connection cancels the first.
 
 Reply:
@@ -332,12 +337,14 @@ Reply:
                                        // null when untrimmed
   "replies": [{ "header": "# 11-24 13:05 (wake: mail) · ask",   // as the composer shows it
                 "passages": [["line", "", "line"], ["line"]],    // verbatim, unquoted
+                "prefills": ["yes, go ahead", null],             // optional, parallel to passages; omitted when none
                 "inProgress": false }],
   "notices": ["trimmed 5 replies since your last prompt to what needs you"],
   "warnings": [],                      // e.g. trim failed, quoted them all, untrimmed
   "empty": null,                       // or no_replies | never_spoke | nothing_since
                                        //    | one_prompt | nothing_kept (reason in notices)
-  "model": "claude-opus-5-5" }
+  "model": "claude-opus-5-5",
+  "unmatchedNotes": ["ask Sam"] }      // optional; omitted when empty
 ```
 
 honk chat's composer text is the summary, then each reply's header and its passages as `> `
