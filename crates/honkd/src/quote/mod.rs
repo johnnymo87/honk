@@ -92,6 +92,8 @@ pub struct Pending {
     pub note: String,
     /// "3 replies since your last prompt", for the notices.
     pub what: String,
+    /// Split notes from `req.notes` (empty when no notes were passed).
+    pub notes: Vec<String>,
     pub batches: Vec<std::ops::Range<usize>>,
     pub prompts: Vec<String>,
     pub key: u64,
@@ -122,15 +124,17 @@ fn untrimmed(q: &pick::Quoted) -> Vec<QuotedReply> {
         .map(|r| QuotedReply {
             header: r.header.clone(),
             passages: vec![r.text.lines().map(str::to_string).collect()],
+            prefills: Vec::new(),
             in_progress: r.in_progress,
         })
         .collect()
 }
 
-fn empty(why: Empty, notice: String) -> Step {
+fn empty(why: Empty, notice: String, unmatched_notes: Vec<String>) -> Step {
     Step::Done(QuoteReply {
         empty: Some(why),
         notices: vec![notice],
+        unmatched_notes,
         ..Default::default()
     })
 }
@@ -141,10 +145,12 @@ pub fn prepare(
     blocks: &[turns::Block],
     asked: Pick,
     full: bool,
+    notes: Option<&str>,
     running: bool,
     batch_bytes: usize,
     fmt_time: impl Fn(i64) -> Option<String>,
 ) -> Step {
+    let notes = notes.map(trim::split_notes).unwrap_or_default();
     let build = |p| pick::build(blocks, p, running, &fmt_time);
     let (result, used, note) = match build(asked) {
         Err(pick::Empty::OnePrompt) => (
@@ -175,9 +181,10 @@ pub fn prepare(
                     "no replies {}{yet}; /quote N quotes the last N replies",
                     used.describe()
                 ),
+                notes,
             );
         }
-        Err(_) => return empty(Empty::NoReplies, "no replies to quote".into()),
+        Err(_) => return empty(Empty::NoReplies, "no replies to quote".into(), notes),
     };
     let note = note.or_else(|| match used {
         Pick::Last { n } if q.count < n => Some(format!("only {} replies to quote", q.count)),
@@ -185,17 +192,18 @@ pub fn prepare(
     });
     let what = quoted_what(&q, used);
     let note = note.map(|n| format!("{n}; ")).unwrap_or_default();
-    let done = |notice: String| {
+    let done = |notice: String, unmatched_notes: Vec<String>| {
         Step::Done(QuoteReply {
             replies: untrimmed(&q),
             notices: vec![notice],
+            unmatched_notes,
             ..Default::default()
         })
     };
     if full {
-        return done(format!("{note}quoted {what}, untrimmed"));
+        return done(format!("{note}quoted {what}, untrimmed"), notes);
     }
-    if q.text.len() <= trim::MIN_BYTES {
+    if notes.is_empty() && q.text.len() <= trim::MIN_BYTES {
         let mut msg = format!("{note}quoted {what} in full: too short for trimming to help");
         if matches!(asked, Pick::Since) {
             msg.push_str(
@@ -203,16 +211,17 @@ pub fn prepare(
                  /quote prev counts from your previous prompt",
             );
         }
-        return done(msg);
+        return done(msg, notes);
     }
     let sent = trim::sendable(&q.replies);
     if sent.is_empty() {
-        return done(format!(
-            "{note}quoted {what}: still being written, untrimmed"
-        ));
+        return done(
+            format!("{note}quoted {what}: still being written, untrimmed"),
+            notes,
+        );
     }
     let batches = trim::batches(&sent, batch_bytes);
-    let prompts = trim::batch_prompts(&sent, q.your_prompt.as_deref(), &batches);
+    let prompts = trim::batch_prompts(&sent, q.your_prompt.as_deref(), &batches, &notes);
     let key = hash_of(&prompts.join("\u{0}"));
     drop(sent);
     Step::Trim(Pending {
@@ -220,6 +229,7 @@ pub fn prepare(
         pick: used,
         note,
         what,
+        notes,
         batches,
         prompts,
         key,
@@ -231,7 +241,7 @@ pub fn all_good(p: &Pending, answers: &[Result<trim::Answer, String>]) -> bool {
     let sent = trim::sendable(&p.quoted.replies);
     p.batches.iter().zip(answers).all(|(b, a)| {
         a.as_ref()
-            .is_ok_and(|(text, _)| trim::parse(text, &sent[b.clone()]).is_ok())
+            .is_ok_and(|(text, _)| trim::parse(text, &sent[b.clone()], p.notes.len()).is_ok())
     })
 }
 
@@ -248,18 +258,24 @@ pub fn finish(p: &Pending, answers: &[Result<trim::Answer, String>], cached: boo
     } else {
         calls
     };
+    let with_notes = if p.notes.is_empty() {
+        ""
+    } else {
+        " with your notes"
+    };
     let mut reply = QuoteReply {
         notices: vec![format!(
-            "{}trimmed {} to what needs you{how}",
+            "{}trimmed {} to what needs you{with_notes}{how}",
             p.note, p.what
         )],
         ..Default::default()
     };
     let sent = trim::sendable(&p.quoted.replies);
-    match trim::merge(&sent, &p.batches, answers) {
+    match trim::merge(&sent, &p.batches, answers, p.notes.len()) {
         Ok(m) if m.kept.is_empty() && !p.quoted.replies.iter().any(|r| r.in_progress) => {
             reply.empty = Some(Empty::NothingKept);
             reply.model = m.model;
+            reply.unmatched_notes = p.notes.clone();
             reply.notices.push(format!(
                 "the model found nothing that needs you; {full} quotes them all"
             ));
@@ -276,10 +292,12 @@ pub fn finish(p: &Pending, answers: &[Result<trim::Answer, String>], cached: boo
                     p.batches.len()
                 ));
             }
-            let (summary, replies) = trim::render(&p.quoted.replies, &kept, model.as_deref());
+            let (summary, replies, unmatched_notes) =
+                trim::render(&p.quoted.replies, &kept, model.as_deref(), &p.notes);
             reply.summary = Some(summary);
             reply.replies = replies;
             reply.model = model;
+            reply.unmatched_notes = unmatched_notes;
         }
         Err(why) => {
             reply.notices.clear();
@@ -292,6 +310,7 @@ pub fn finish(p: &Pending, answers: &[Result<trim::Answer, String>], cached: boo
                 .warnings
                 .push(format!("trim failed ({why}); quoted them all, untrimmed"));
             reply.replies = untrimmed(&p.quoted);
+            reply.unmatched_notes = p.notes.clone();
         }
     }
     reply
@@ -367,6 +386,7 @@ impl Hub {
             &blocks,
             req.pick,
             req.full,
+            req.notes.as_deref(),
             running,
             self.quote_batch_bytes,
             pick::local_time,
@@ -391,6 +411,11 @@ impl Hub {
                     .and_then(|h| coordinator_program(&h.cwd))
             }
         };
+        let system = if p.notes.is_empty() {
+            trim::SYSTEM
+        } else {
+            trim::SYSTEM_WITH_NOTES
+        };
         let gate = tokio::sync::Semaphore::new(trim::PARALLEL);
         let stop = AtomicBool::new(false);
         let mut cancels = Vec::new();
@@ -398,7 +423,7 @@ impl Hub {
             let (tx, rx) = oneshot::channel();
             cancels.push(tx);
             let one = crate::oneshot::OneshotReq {
-                system: trim::SYSTEM.to_string(),
+                system: system.to_string(),
                 prompt: prompt.clone(),
                 effort: Some("low".into()),
                 timeout: crate::oneshot::DEFAULT_TIMEOUT,
@@ -491,7 +516,7 @@ mod tests {
     #[test]
     fn full_quotes_every_line_with_a_notice() {
         let blocks = vec![user("me"), ast("a\n\nb", 1)];
-        let r = done(prepare(&blocks, Pick::Since, true, false, 100, fmt));
+        let r = done(prepare(&blocks, Pick::Since, true, None, false, 100, fmt));
         assert_eq!(r.composer_text(), "# T1 (you)\n> a\n>\n> b");
         assert_eq!(
             r.notices,
@@ -503,7 +528,7 @@ mod tests {
     #[test]
     fn short_quotes_are_not_trimmed_and_point_at_n_and_prev() {
         let blocks = vec![user("me"), ast("a", 1)];
-        let r = done(prepare(&blocks, Pick::Since, false, false, 100, fmt));
+        let r = done(prepare(&blocks, Pick::Since, false, None, false, 100, fmt));
         assert_eq!(r.composer_text(), "# T1 (you)\n> a");
         assert!(r.notices[0].contains("too short for trimming"), "{r:?}");
         assert!(r.notices[0].contains("/quote prev"), "{r:?}");
@@ -511,6 +536,7 @@ mod tests {
             &blocks,
             Pick::Last { n: 4 },
             false,
+            None,
             false,
             100,
             fmt,
@@ -524,26 +550,113 @@ mod tests {
     }
 
     #[test]
+    fn short_quotes_with_notes_still_trim_and_preserve_unmatched_on_fallbacks() {
+        let blocks = vec![user("me"), ast("ship v2?\nother?", 1)];
+        // Short reply WITH notes -> goes to model instead of short-circuiting.
+        let p = pending(prepare(
+            &blocks,
+            Pick::Since,
+            false,
+            Some("yes ship\nleftover"),
+            false,
+            100_000,
+            fmt,
+        ));
+        assert_eq!(p.notes, vec!["yes ship", "leftover"]);
+        assert!(p.prompts[0].contains("N1: yes ship"));
+        let r = finish(
+            &p,
+            &[Ok((
+                r#"{"keep":[{"reply":1,"tag":"ask","passages":[{"lines":[[1,1]],"prefill":"yes, ship it","notes":[1]},{"lines":[[2,2]]}]}]}"#.into(),
+                Some("m".into()),
+            ))],
+            false,
+        );
+        assert_eq!(
+            r.replies[0].prefills,
+            vec![Some("yes, ship it".to_string()), None]
+        );
+        assert_eq!(r.unmatched_notes, vec!["leftover".to_string()]);
+        assert!(r.notices[0].contains("with your notes"), "{:?}", r.notices);
+
+        // full: true with notes -> returns all notes in unmatched_notes.
+        let r_full = done(prepare(
+            &blocks,
+            Pick::Since,
+            true,
+            Some("note a\nnote b"),
+            false,
+            100,
+            fmt,
+        ));
+        assert_eq!(r_full.unmatched_notes, vec!["note a", "note b"]);
+
+        // Empty with notes -> returns all notes in unmatched_notes.
+        let r_empty = done(prepare(
+            &[],
+            Pick::Since,
+            false,
+            Some("note a"),
+            false,
+            100,
+            fmt,
+        ));
+        assert_eq!(r_empty.empty, Some(Empty::NoReplies));
+        assert_eq!(r_empty.unmatched_notes, vec!["note a"]);
+
+        // NothingKept and total failure -> return all notes in unmatched_notes.
+        let r_nk = finish(&p, &[Ok((r#"{"keep":[]}"#.into(), None))], false);
+        assert_eq!(r_nk.empty, Some(Empty::NothingKept));
+        assert_eq!(r_nk.unmatched_notes, vec!["yes ship", "leftover"]);
+        let r_err = finish(&p, &[Err("timeout".into())], false);
+        assert_eq!(r_err.unmatched_notes, vec!["yes ship", "leftover"]);
+    }
+
+    #[test]
+    fn cache_key_differs_with_notes() {
+        let blocks = long();
+        let p_none = pending(prepare(
+            &blocks,
+            Pick::Since,
+            false,
+            None,
+            false,
+            100_000,
+            fmt,
+        ));
+        let p_notes = pending(prepare(
+            &blocks,
+            Pick::Since,
+            false,
+            Some("ship it"),
+            false,
+            100_000,
+            fmt,
+        ));
+        assert_ne!(p_none.key, p_notes.key);
+    }
+
+    #[test]
     fn empty_cases_and_fallbacks() {
-        let r = done(prepare(&[], Pick::Since, false, false, 100, fmt));
+        let r = done(prepare(&[], Pick::Since, false, None, false, 100, fmt));
         assert_eq!(r.empty, Some(Empty::NoReplies));
         assert_eq!(r.notices, vec!["no replies to quote"]);
         let waiting = vec![user("me"), ast("a", 1), user("again")];
-        let r = done(prepare(&waiting, Pick::Since, false, true, 100, fmt));
+        let r = done(prepare(&waiting, Pick::Since, false, None, true, 100, fmt));
         assert_eq!(r.empty, Some(Empty::NothingSince));
         assert_eq!(
             r.notices,
             vec!["no replies since your last prompt yet; /quote N quotes the last N replies"]
         );
         let wakes = vec![user("[sw wake run=r reason=x] x"), ast("a", 1)];
-        let r = done(prepare(&wakes, Pick::Since, true, false, 100, fmt));
+        let r = done(prepare(&wakes, Pick::Since, true, None, false, 100, fmt));
         assert!(
             r.notices[0].starts_with("no prompt of yours in this session, so the last 1; "),
             "{r:?}"
         );
         assert_eq!(r.composer_text(), "# T1 (wake: x)\n> a");
         let one = vec![user("only"), ast("a", 1)];
-        let r = done(prepare(&one, Pick::Prev, true, false, 100, fmt));
+        let r = done(prepare(&one, Pick::Prev, true, None, false, 100, fmt));
         assert!(
             r.notices[0]
                 .starts_with("only one prompt of yours in this session, so counting from it; "),
@@ -553,7 +666,7 @@ mod tests {
 
     #[test]
     fn long_quotes_are_batched_and_finished_from_the_answers() {
-        let p = pending(prepare(&long(), Pick::Since, false, false, 4500, fmt));
+        let p = pending(prepare(&long(), Pick::Since, false, None, false, 4500, fmt));
         assert_eq!(p.batches.len(), 2, "{:?}", p.batches);
         assert_eq!(p.prompts.len(), 2);
         assert!(p.prompts[0].starts_with("(Part 1 of 2"));
@@ -595,6 +708,7 @@ mod tests {
             &long(),
             Pick::Last { n: 2 },
             false,
+            None,
             false,
             100_000,
             fmt,
@@ -626,6 +740,7 @@ mod tests {
             &blocks,
             Pick::Last { n: 4 },
             false,
+            None,
             true,
             100_000,
             fmt,

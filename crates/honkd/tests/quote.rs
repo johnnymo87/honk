@@ -198,6 +198,56 @@ async fn trimmed_quote_uses_the_model_tags_its_spend_and_caches() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn trimmed_quote_with_notes_prefills_returns_unmatched_and_separates_cache() {
+    let fake = FakeGoose::start().await;
+    fake.script_prompt(vec![
+        r#"{"keep":[{"reply":1,"tag":"fyi","passages":[{"lines":[[1,1]]}]},{"reply":3,"tag":"ask","passages":[{"lines":[[44,44]],"prefill":"yes, proceed","notes":[1]}]}]}"#.into(),
+    ]);
+    let h = honkd(&fake, &[]).await;
+    write_log(h.state_dir.path(), "20261124_notes");
+    let mut v = Viewer::connect(&h).await;
+    let res = v
+        .call(
+            "_honk/quote",
+            json!({
+                "sessionId": "20261124_notes",
+                "pick": { "kind": "since" },
+                "notes": "yes proceed on Q2\nask Sam about certs",
+                "quoteId": "qn1"
+            }),
+        )
+        .await;
+    let r = &res["result"];
+    let replies = r["replies"].as_array().unwrap();
+    assert_eq!(replies.len(), 2, "{res}");
+    assert!(replies[0].get("prefills").is_none(), "{replies:?}");
+    assert_eq!(replies[1]["prefills"], json!(["yes, proceed"]));
+    assert_eq!(r["unmatchedNotes"], json!(["ask Sam about certs"]));
+
+    let prompts = sent(&fake, "session/prompt");
+    assert_eq!(prompts.len(), 1);
+    let text = prompts[0]["params"]["prompt"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("N1: yes proceed on Q2") && text.contains("N2: ask Sam about certs"),
+        "{text}"
+    );
+
+    // Same replies WITHOUT notes must NOT hit the notes-guided cache.
+    fake.script_prompt(vec![
+        r#"{"keep":[{"reply":3,"lines":[[44,44]],"tag":"ask"}]}"#.into(),
+    ]);
+    let res2 = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": "20261124_notes", "pick": { "kind": "since" }, "quoteId": "qn2" }),
+        )
+        .await;
+    assert_eq!(sent(&fake, "session/prompt").len(), 2, "separate cache key");
+    assert!(res2["result"].get("unmatchedNotes").is_none());
+    assert!(res2["result"]["replies"][0].get("prefills").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cancel_stops_the_model_calls_and_cleans_up() {
     let fake = FakeGoose::start().await;
     fake.script_prompt((0..500).map(|i| format!("{i} ")).collect());
