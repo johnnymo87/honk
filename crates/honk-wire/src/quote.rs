@@ -127,6 +127,17 @@ pub fn quote_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 impl QuoteReply {
+    /// True if this reply accounted for notes (at least one non-empty prefill or at least one
+    /// unmatched note). Used by clients to detect an older honkd that ignored `req.notes`.
+    pub fn has_notes_outcome(&self) -> bool {
+        !self.unmatched_notes.is_empty()
+            || self.replies.iter().any(|r| {
+                r.prefills
+                    .iter()
+                    .any(|p| p.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            })
+    }
+
     /// The text honk chat loads into its composer: the summary line, then each reply's header
     /// and its passages quoted (with any prefilled answer below its `> ` block and `# …`
     /// between passages), followed by any unmatched notes. Empty when nothing was quoted and

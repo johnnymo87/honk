@@ -357,6 +357,16 @@ impl Hub {
         if matches!(req.pick, Pick::Last { n: 0 }) {
             return Err(QuoteError::BadRequest("pick.n must be at least 1".into()));
         }
+        if req
+            .notes
+            .as_ref()
+            .is_some_and(|n| n.len() > trim::MAX_NOTES_BYTES)
+        {
+            return Err(QuoteError::BadRequest(format!(
+                "notes exceeds {} bytes",
+                trim::MAX_NOTES_BYTES
+            )));
+        }
         let path = self.state_dir.join("sessions").join(format!("{sid}.jsonl"));
         if !path.is_file() {
             return Err(QuoteError::BadRequest(format!(

@@ -74,24 +74,24 @@ fn parse_slash_quote(text: &str) -> Option<&str> {
 }
 
 /// Splits the first line of `/quote`'s argument at a standalone `--` token into
-/// `(cmd_part, inline_notes)`.
-fn split_quote_dash(first_line: &str) -> (&str, Option<&str>) {
+/// `(cmd_part, has_dash, inline_notes)`.
+fn split_quote_dash(first_line: &str) -> (&str, bool, Option<&str>) {
     let trimmed = first_line.trim();
     if trimmed == "--" {
-        return ("", None);
+        return ("", true, None);
     }
     if let Some(after) = trimmed.strip_prefix("-- ") {
         let after = after.trim();
-        return ("", (!after.is_empty()).then_some(after));
+        return ("", true, (!after.is_empty()).then_some(after));
     }
     if let Some((before, after)) = trimmed.split_once(" -- ") {
         let after = after.trim();
-        return (before.trim(), (!after.is_empty()).then_some(after));
+        return (before.trim(), true, (!after.is_empty()).then_some(after));
     }
     if let Some(before) = trimmed.strip_suffix(" --") {
-        return (before.trim(), None);
+        return (before.trim(), true, None);
     }
-    (trimmed, None)
+    (trimmed, false, None)
 }
 
 pub struct App {
@@ -555,10 +555,12 @@ impl App {
                     let mut stdout = std::io::stdout();
                     self.yank_last_assistant(&mut stdout);
                 } else if !trimmed.is_empty() {
-                    if !trimmed.starts_with('/') || trimmed.starts_with("//") {
+                    let restored_notes = if !trimmed.starts_with('/') || trimmed.starts_with("//") {
                         // You answered; a quote of what came before would arrive stale.
-                        self.drop_trim("trim cancelled: you sent a prompt");
-                    }
+                        self.drop_trim("trim cancelled: you sent a prompt")
+                    } else {
+                        None
+                    };
                     let _ = self.cmd_tx.send(UiCommand::Line(text.clone()));
                     self.history.push(text);
                     self.reset_history_recall();
@@ -566,6 +568,9 @@ impl App {
                     self.reset_event_handler();
                     self.composer.mode = EditorMode::Insert;
                     self.composer_maximized = false;
+                    if let Some(notes) = restored_notes {
+                        self.restore_notes_to_composer(&notes);
+                    }
                 }
             }
             Action::Newline => {
@@ -700,18 +705,18 @@ impl App {
     /// prompt, the last N, or since your previous prompt, with no cap. Without `full`, trimmed
     /// by the default model to what you need to see. Notes guide selection (floor, not ceiling)
     /// and prefill answers under matching passages; unmatched notes appear at the end. For
-    /// `:quote` without `full` and without inline notes, non-empty composer text is used as
-    /// notes; for `:quote full`, `keep_draft` keeps the current composer text below the quote.
+    /// `:quote [N|prev] --` (trailing `--` with no inline notes), non-empty composer text is
+    /// sent as notes; plain `:quote` keeps the current composer text as a draft below the quote.
     pub fn quote(&mut self, arg: &str, keep_draft: bool) {
-        let Some((pick, trim, inline_notes)) = self.parse_quote_arg(arg) else {
-            if !keep_draft && !arg.contains('\n') {
+        let Some((pick, trim, has_dash, inline_notes)) = self.parse_quote_arg(arg) else {
+            if !keep_draft && !arg.contains('\n') && !arg.contains("--") {
                 self.set_composer_text("");
                 self.reset_event_handler();
             }
             self.transcript.apply_notice(Notice::warning(format!(
                 "invalid /quote argument {:?}: use /quote, /quote N or /quote prev (trimmed by \
-                 the model; add notes after a newline or `-- `), or /quote full, /quote full N \
-                 or /quote full prev (every line)",
+                 the model; add notes after a newline, `-- <notes>`, or `:quote --`), or /quote \
+                 full, /quote full N or /quote full prev (every line)",
                 arg.trim()
             )));
             return;
@@ -727,12 +732,14 @@ impl App {
                 .apply_notice(Notice::warning("/quote needs honkd, and honk has none"));
             return;
         }
-        if !trim {
-            self.drop_trim("trim cancelled for the untrimmed quote");
-        }
-        let (notes, draft) = if keep_draft {
+        let cancelled_notes = if !trim {
+            self.drop_trim("trim cancelled for the untrimmed quote")
+        } else {
+            None
+        };
+        let (notes, mut draft) = if keep_draft {
             let composer = self.get_composer_text();
-            if trim && inline_notes.is_none() && !composer.trim().is_empty() {
+            if has_dash && inline_notes.is_none() && !composer.trim().is_empty() {
                 self.set_composer_text("");
                 self.reset_event_handler();
                 (Some(composer.trim().to_string()), String::new())
@@ -744,6 +751,14 @@ impl App {
             self.reset_event_handler();
             (inline_notes, String::new())
         };
+        if let Some(prev_notes) = cancelled_notes {
+            if draft.trim().is_empty() {
+                draft = prev_notes;
+            } else {
+                draft = format!("{prev_notes}\n\n{draft}");
+            }
+            self.set_composer_text(&draft);
+        }
         let seq = self.trim_seq + 1;
         let req = QuoteReq {
             session_id: self.session_id.clone(),
@@ -797,8 +812,8 @@ impl App {
     }
 
     /// `[full|all] [N|prev] [-- <notes>]` (optionally followed by `\n<notes>`) as
-    /// `(which replies, whether to trim them, optional notes)`; None if malformed.
-    fn parse_quote_arg(&mut self, arg: &str) -> Option<(Pick, bool, Option<String>)> {
+    /// `(which replies, whether to trim them, has_dash, optional notes)`; None if malformed.
+    fn parse_quote_arg(&mut self, arg: &str) -> Option<(Pick, bool, bool, Option<String>)> {
         let (first_line, rest_lines) = match arg.split_once('\n') {
             Some((a, b)) => (
                 a.trim_end_matches('\r'),
@@ -806,7 +821,7 @@ impl App {
             ),
             None => (arg.trim_end_matches('\r'), None),
         };
-        let (cmd_part, inline_notes) = split_quote_dash(first_line);
+        let (cmd_part, has_dash, inline_notes) = split_quote_dash(first_line);
         // `full` (or `all`) may come before or after the rest: `/quote all 20`, `/quote 20 all`.
         let all: Vec<&str> = cmd_part.split_whitespace().collect();
         let words: Vec<&str> = all
@@ -834,7 +849,7 @@ impl App {
             (None, Some(b)) => Some(b.to_string()),
             (None, None) => None,
         };
-        Some((pick, trim, notes))
+        Some((pick, trim, has_dash, notes))
     }
 
     /// Puts `text` in the composer ahead of `draft`, maximized, in normal mode at the top.
@@ -856,8 +871,7 @@ impl App {
     /// connection closes) and quote nothing, restoring any notes sent with it.
     pub fn cancel_trim(&mut self) {
         if let Some(full) = self.trim.as_ref().map(|t| t.full.clone()) {
-            let restore = self.trim.as_mut().and_then(|t| t.restore_notes.take());
-            self.drop_trim(&format!(
+            let restore = self.drop_trim(&format!(
                 "trim cancelled; {full} quotes the same replies without the model"
             ));
             if let Some(notes) = restore {
@@ -877,14 +891,17 @@ impl App {
         }
     }
 
-    /// Stops a pending quote, if any, saying why.
-    fn drop_trim(&mut self, why: &str) {
+    /// Stops a pending quote, if any, saying why. Returns any notes carried by the cancelled
+    /// quote so the caller can restore them.
+    fn drop_trim(&mut self, why: &str) -> Option<String> {
         if let Some(t) = self.trim.take() {
             if let Some(a) = t.abort {
                 a.abort();
             }
             self.transcript.apply_notice(Notice::info(why));
+            return t.restore_notes;
         }
+        None
     }
 
     /// honkd answered: show its notices and load the quote, if any. Text typed while it ran
@@ -894,7 +911,7 @@ impl App {
             return;
         }
         let t = self.trim.take().expect("checked");
-        let reply = match done.result {
+        let mut reply = match done.result {
             Ok(r) => r,
             Err(why) => {
                 self.transcript
@@ -905,6 +922,16 @@ impl App {
                 return;
             }
         };
+        // Deploy-skew guard: an older honkd silently drops unknown `notes`, returning neither
+        // any prefill nor any `unmatchedNotes`. Warn and preserve the raw notes so none are lost.
+        if let Some(raw_notes) = t.restore_notes
+            && !reply.has_notes_outcome()
+        {
+            reply.warnings.push(
+                "honkd ignored your notes (restart honkd to update); kept your notes below".into(),
+            );
+            reply.unmatched_notes.push(raw_notes);
+        }
         // Nothing to quote is a warning, as it always was; the model keeping nothing is not.
         let nothing = reply.empty.is_some_and(|e| e != Empty::NothingKept);
         for n in &reply.notices {
@@ -3028,10 +3055,20 @@ mod tests {
     }
 
     #[test]
-    fn test_colon_quote_uses_pretyped_composer_as_notes_and_restores_on_cancel_or_error() {
+    fn test_colon_quote_uses_pretyped_composer_with_dash_and_restores_on_cancel_error_or_old_honkd()
+    {
+        // Plain `:quote` keeps composer draft below unchanged.
+        let (mut app, _rx) = quote_app();
+        app.set_composer_text("my draft");
+        app.execute_app_command("quote");
+        let t = app.trim.as_ref().expect("pending");
+        assert_eq!(t.req.notes, None);
+        assert_eq!(app.get_composer_text(), "my draft");
+
+        // `:quote --` sends pre-typed composer text as notes.
         let (mut app, mut cmd_rx) = quote_app();
         app.set_composer_text("- ship v2\n- check logs");
-        app.execute_app_command("quote");
+        app.execute_app_command("quote --");
         assert!(cmd_rx.try_recv().is_err());
         assert!(app.is_composer_empty(), "notes moved into request");
         let t = app.trim.as_ref().expect("pending");
@@ -3044,11 +3081,54 @@ mod tests {
         assert_eq!(app.get_composer_text(), "- ship v2\n- check logs");
 
         // Error from honkd also restores notes.
-        app.execute_app_command("quote 3");
+        app.execute_app_command("quote 3 --");
         assert!(app.is_composer_empty());
         answer(&mut app, Err("boom"));
         assert_eq!(app.get_composer_text(), "- ship v2\n- check logs");
         assert!(last_notice(&app).contains("/quote failed: boom"));
+
+        // Older honkd ignoring notes (neither prefills nor unmatchedNotes): warns and keeps notes.
+        app.execute_app_command("quote --");
+        answer(&mut app, Ok(full_reply()));
+        assert!(
+            app.transcript
+                .blocks
+                .iter()
+                .any(|b| b.text.contains("honkd ignored your notes"))
+        );
+        assert!(
+            app.get_composer_text()
+                .ends_with("# unmatched notes\n- ship v2\n- check logs"),
+            "{}",
+            app.get_composer_text()
+        );
+
+        // Sending a prompt while guided trim is running restores notes into the composer.
+        let (mut app, mut cmd_rx) = quote_app();
+        app.set_composer_text("/quote -- keep me");
+        app.composer.mode = EditorMode::Normal;
+        submit(&mut app);
+        app.composer.mode = EditorMode::Insert;
+        type_str(&mut app, "go ahead");
+        submit(&mut app);
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            UiCommand::Line("go ahead".into())
+        );
+        assert_eq!(app.get_composer_text(), "keep me");
+
+        // Replacing a guided trim with `/quote full` preserves the cancelled notes as draft.
+        let (mut app, _rx) = quote_app();
+        app.set_composer_text("/quote -- keep me too");
+        app.composer.mode = EditorMode::Normal;
+        submit(&mut app);
+        app.execute_app_command("quote full 1");
+        answer(&mut app, Ok(full_reply()));
+        assert!(
+            app.get_composer_text().ends_with("\n\nkeep me too"),
+            "{}",
+            app.get_composer_text()
+        );
     }
 
     #[test]

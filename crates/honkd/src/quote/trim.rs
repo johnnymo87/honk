@@ -32,7 +32,8 @@ pub const SYSTEM_WITH_NOTES: &str = r#"You pick, from a coordinator agent's rece
 Jonathan also attached numbered notes (N1, N2, ...) he took while reading. Treat his notes as a FLOOR, not a ceiling:
 - Keep every passage that any of his notes addresses or replies to, even if you would otherwise have trimmed it.
 - Think critically and independently about the rest of the transcript: do NOT stop at matching his notes. Still select every other question, blocker, decision, risk, or important result that needs his attention, just as you would without notes.
-- For each kept passage that one or more notes address, include a concise "prefill" answer drawn faithfully from those notes (preserving Jonathan's intent without inventing facts) and list the matched note numbers in "notes".
+- For each kept passage that one or more notes address, include a "prefill" answer drawn faithfully from those notes (preserve all of Jonathan's caveats, conditions, dates, and specifics — only strip leading bullets/topic labels if needed; never shorten away conditions or invent facts) and list the matched note numbers in "notes".
+- Never include a "prefill" unless at least one note in "notes" actually addresses that passage.
 - If two adjacent passages in the same reply are addressed by different notes (or one has a prefill and one does not), emit them as separate entries in "passages" so each prefill lands under its own passage.
 - Only cite a note on a passage in THIS input that it actually addresses; if a note matches nothing here, do not force it.
 
@@ -74,6 +75,9 @@ pub fn split_notes(raw: &str) -> Vec<String> {
     }
     items
 }
+
+/// Most bytes of `notes` accepted in one `_honk/quote` request (copied into every batch).
+pub const MAX_NOTES_BYTES: usize = 50_000;
 
 /// Most bytes of reply text one model call is sent (about 25k tokens). A longer span is
 /// split into several calls; a single reply longer than this gets a call of its own.
@@ -464,16 +468,17 @@ fn extract_ranges(obj: &Value, len: usize) -> Vec<(usize, usize)> {
 }
 
 fn extract_prefill_and_notes(obj: &Value, note_count: usize) -> (Option<String>, Vec<usize>) {
+    if note_count == 0 {
+        return (None, Vec::new());
+    }
     let prefill = obj
         .get("prefill")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    // Only mark notes as matched when this passage actually carries a non-empty prefill,
-    // guaranteeing no note is ever silently dropped.
-    if prefill.is_none() || note_count == 0 {
-        return (prefill, Vec::new());
+    if prefill.is_none() {
+        return (None, Vec::new());
     }
     let mut matched: Vec<usize> = obj
         .get("notes")
@@ -486,6 +491,10 @@ fn extract_prefill_and_notes(obj: &Value, note_count: usize) -> (Option<String>,
         .collect();
     matched.sort_unstable();
     matched.dedup();
+    // Drop any prefill that cites no valid note (prevents model-invented answers).
+    if matched.is_empty() {
+        return (None, Vec::new());
+    }
     (prefill, matched)
 }
 
@@ -1033,6 +1042,31 @@ mod tests {
         )
         .unwrap();
         let (_, replies, unmatched) = render(&rs, &k, None, &notes);
+        assert!(replies[0].prefills.is_empty());
+        assert_eq!(unmatched, notes);
+    }
+
+    #[test]
+    fn prefill_without_valid_note_or_in_unguided_quote_is_dropped() {
+        let rs = vec![reply("T1", "question?")];
+        let sent: Vec<&Reply> = rs.iter().collect();
+        // Unguided (note_count == 0): model-invented prefill must be ignored.
+        let k = parse(
+            r#"{"keep":[{"reply":1,"passages":[{"lines":[[1,1]],"prefill":"invented","notes":[1]}]}]}"#,
+            &sent,
+            0,
+        )
+        .unwrap();
+        assert_eq!(k[0].passages[0].prefill, None);
+        // Guided, but prefill cites no valid note: dropped, and the real note stays unmatched.
+        let notes = vec!["real note".to_string()];
+        let k2 = parse(
+            r#"{"keep":[{"reply":1,"passages":[{"lines":[[1,1]],"prefill":"invented"}]}]}"#,
+            &sent,
+            notes.len(),
+        )
+        .unwrap();
+        let (_, replies, unmatched) = render(&rs, &k2, None, &notes);
         assert!(replies[0].prefills.is_empty());
         assert_eq!(unmatched, notes);
     }
