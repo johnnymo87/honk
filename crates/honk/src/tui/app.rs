@@ -609,11 +609,16 @@ impl App {
                 }
             }
             Action::Interrupt => {
-                // A maximized draft (e.g. a loaded quote) is cleared even mid-run, so the
-                // reflex "Ctrl-C to discard" cannot cancel the run instead.
-                if (self.is_idle() || self.composer_maximized) && !self.is_composer_empty() {
-                    self.set_composer_text("");
+                // A maximized composer (with or without a draft) is always unmaximized first
+                // (clearing any draft), even mid-run, so Ctrl-C never cancels a turn while the
+                // maximized composer is open.
+                if self.composer_maximized {
+                    if !self.is_composer_empty() {
+                        self.set_composer_text("");
+                    }
                     self.composer_maximized = false;
+                } else if self.is_idle() && !self.is_composer_empty() {
+                    self.set_composer_text("");
                 } else {
                     let _ = self.cmd_tx.send(UiCommand::Interrupt);
                 }
@@ -626,6 +631,9 @@ impl App {
             }
             Action::Edtui(key) => {
                 self.event_handler.on_key_event(key, &mut self.composer);
+                if !composer_empty && self.is_composer_empty() {
+                    self.composer_maximized = false;
+                }
             }
             Action::EscKey(next_key) => {
                 self.composer.mode = EditorMode::Normal;
@@ -3192,6 +3200,185 @@ mod tests {
         assert!(app.is_composer_empty());
         assert!(!app.composer_maximized);
         assert!(cmd_rx.try_recv().is_err(), "no interrupt sent");
+    }
+
+    #[test]
+    fn test_editing_maximized_composer_to_empty_unmaximizes() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+
+        // Normal mode `x` deleting the last character unmaximizes.
+        let mut app = App::new("ses_edit", cmd_tx.clone());
+        app.set_composer_text("a");
+        app.composer.mode = EditorMode::Normal;
+        app.composer.cursor = edtui::Index2::new(0, 0);
+        app.composer_maximized = true;
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(app.is_composer_empty());
+        assert!(!app.composer_maximized);
+
+        // Normal mode `dd` keeps maximized while lines remain, then unmaximizes on empty.
+        let mut app = App::new("ses_dd", cmd_tx.clone());
+        app.set_composer_text("line 1\nline 2");
+        app.composer.mode = EditorMode::Normal;
+        app.composer.cursor = edtui::Index2::new(0, 0);
+        app.composer_maximized = true;
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(!app.is_composer_empty());
+        assert!(app.composer_maximized);
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(app.is_composer_empty());
+        assert!(!app.composer_maximized);
+
+        // Normal mode `cw` emptying a single-word composer unmaximizes and enters insert mode.
+        let mut app = App::new("ses_cw", cmd_tx.clone());
+        app.set_composer_text("only");
+        app.composer.mode = EditorMode::Normal;
+        app.composer.cursor = edtui::Index2::new(0, 0);
+        app.composer_maximized = true;
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.get_composer_text(), "");
+        assert_eq!(app.composer.mode, EditorMode::Insert);
+        assert!(!app.composer_maximized);
+
+        // Visual-line delete (`V`, `j`, `d`) emptying all lines unmaximizes.
+        let mut app = App::new("ses_vis", cmd_tx.clone());
+        app.set_composer_text("one\ntwo");
+        app.composer.mode = EditorMode::Normal;
+        app.composer.cursor = edtui::Index2::new(0, 0);
+        app.composer_maximized = true;
+        app.handle_key(press(KeyCode::Char('V'), KeyModifiers::SHIFT));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.get_composer_text(), "");
+        assert!(!app.composer_maximized);
+
+        // Insert mode `Backspace` deleting the last character unmaximizes.
+        let mut app = App::new("ses_bs", cmd_tx);
+        app.set_composer_text("z");
+        app.composer.mode = EditorMode::Insert;
+        app.composer_maximized = true;
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(app.is_composer_empty());
+        assert!(!app.composer_maximized);
+    }
+
+    #[test]
+    fn test_zm_on_empty_composer_stays_maximized_until_text_is_emptied() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_zm_empty", cmd_tx);
+        app.composer.mode = EditorMode::Normal;
+
+        // `zm` on an empty composer maximizes it.
+        app.handle_key(key(KeyCode::Char('z')));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert!(app.composer_maximized);
+        assert!(app.is_composer_empty());
+
+        // No-op edits while already empty must not unmaximize it.
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(app.composer_maximized);
+
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(app.composer.mode, EditorMode::Insert);
+        assert!(app.composer_maximized);
+
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(app.composer_maximized);
+
+        // Typing text keeps it maximized; deleting that text back to empty unmaximizes.
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(!app.is_composer_empty());
+        assert!(app.composer_maximized);
+
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(app.is_composer_empty());
+        assert!(!app.composer_maximized);
+
+        // `zm` toggles back on and off manually.
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('z')));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert!(app.composer_maximized);
+        app.handle_key(key(KeyCode::Char('z')));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert!(!app.composer_maximized);
+    }
+
+    #[test]
+    fn test_ctrl_c_on_empty_maximized_composer_unmaximizes_without_interrupting() {
+        let running_snapshot = || {
+            Some(StateSnapshot {
+                run_state: RunState::Running("r".into()),
+                ownership: Ownership::Foreign,
+                queued_len: 0,
+                replaying: false,
+                prompt_in_flight: false,
+                connection: ConnectionState::Live,
+                mcp_enabled: Vec::new(),
+                model: None,
+                known_models: Vec::new(),
+                models_listed: false,
+                compacting: false,
+                awaiting_permission: false,
+            })
+        };
+
+        for mode in [EditorMode::Normal, EditorMode::Insert] {
+            for busy in [false, true] {
+                let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+                let mut app = App::new("ses_ctrl_c_max", cmd_tx);
+                if busy {
+                    app.state_snapshot = running_snapshot();
+                }
+                app.composer.mode = mode;
+                app.composer_maximized = true;
+                assert!(app.is_composer_empty());
+
+                // First Ctrl-C unmaximizes and does NOT interrupt.
+                app.handle_key(ctrl('c'));
+                assert!(
+                    !app.composer_maximized,
+                    "mode={mode:?} busy={busy}: should unmaximize"
+                );
+                assert!(
+                    cmd_rx.try_recv().is_err(),
+                    "mode={mode:?} busy={busy}: should not interrupt"
+                );
+
+                // Second Ctrl-C (now empty and unmaximized) interrupts as usual.
+                app.handle_key(ctrl('c'));
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    UiCommand::Interrupt,
+                    "mode={mode:?} busy={busy}: second Ctrl-C should interrupt"
+                );
+            }
+        }
+
+        // Insert mode with text in a maximized composer: first Ctrl-C leaves insert mode
+        // (preserving text and maximized), second Ctrl-C in normal mode clears & unmaximizes
+        // without interrupting.
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_ctrl_c_max_ins_text", cmd_tx);
+        app.state_snapshot = running_snapshot();
+        app.set_composer_text("draft");
+        app.composer.mode = EditorMode::Insert;
+        app.composer_maximized = true;
+
+        app.handle_key(ctrl('c'));
+        assert_eq!(app.composer.mode, EditorMode::Normal);
+        assert_eq!(app.get_composer_text(), "draft");
+        assert!(app.composer_maximized);
+        assert!(cmd_rx.try_recv().is_err());
+
+        app.handle_key(ctrl('c'));
+        assert!(app.is_composer_empty());
+        assert!(!app.composer_maximized);
+        assert!(cmd_rx.try_recv().is_err());
     }
 
     #[test]

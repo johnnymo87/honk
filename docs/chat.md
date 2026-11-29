@@ -99,7 +99,7 @@ The user interface consists of three distinct vertical areas:
    - Multiline editor with modal vim navigation.
    - Long lines wrap at the screen edge. The composer grows with the number of wrapped rows,
      up to 8; taller input scrolls to keep the cursor visible. `zm` maximizes it (all but the
-     status bar and 3 transcript rows) until you toggle it back or send.
+     status bar and 3 transcript rows) until you toggle it back, send, or empty it.
    - Pasted text keeps its line breaks (the CR or CRLF that terminals and tmux send become
      newlines). In insert mode it goes in at the cursor, as if typed.
    - Pressing `:` in normal mode switches to a single-line command bar for executing commands.
@@ -115,7 +115,7 @@ The user interface consists of three distinct vertical areas:
 | `Enter` | Insert a newline. |
 | `Shift-Enter` / `Ctrl-J` | Insert a newline. |
 | `Up` / `Down` | Scroll transcript up / down 3 lines (when composer is empty, e.g. mouse wheel via `?1007`); moves cursor in editor when composer has text. |
-| `Ctrl-C` | If composer has text: exits to **Normal Mode** (vim habit). If composer is empty: interrupts active turn (`Action::Interrupt`). |
+| `Ctrl-C` | If composer has text: exits to **Normal Mode** (vim habit). If composer is empty and maximized: unmaximizes without interrupting. Otherwise: interrupts active turn (`Action::Interrupt`). |
 | `Ctrl-D` | If composer is empty: quits `honk chat` (`Action::Quit`). If composer has text: ignored (no-op). |
 | `Ctrl-P` | Previous history entry. |
 | `Ctrl-N` | Next history entry. |
@@ -139,13 +139,13 @@ Press `Esc` or `Ctrl-C` from insert mode to enter normal mode. Press `i` or `a` 
 | `z a` | Toggle tool call expansion (expand/collapse tool arguments and outputs). |
 | `z t` | Toggle thoughts expansion (collapse/expand model reasoning blocks; expanded by default). |
 | `z j` | Toggle JSON payload expansion (expand/collapse structured user messages). |
-| `z m` | Toggle a maximized composer. `/quote` turns it on; sending or clearing the composer turns it off. |
+| `z m` | Toggle a maximized composer. `/quote` turns it on; sending, clearing, or editing the composer to empty turns it off. |
 | `Ctrl-X m` | Open model picker overlay (in both Normal and Insert modes). |
 | `F2` | Cycle to next recent model without reordering recents (in both Normal and Insert modes). |
 | `Shift-F2` | Cycle to previous recent model without reordering recents (in both Normal and Insert modes). |
 | `:` | Open command line bar. |
 | `Ctrl-P` / `Ctrl-N` | Recall previous / next prompt history. |
-| `Ctrl-C` | If composer has text and honk is idle or the composer is maximized: clears composer (and unmaximizes). Otherwise: interrupts active turn (`Action::Interrupt`). |
+| `Ctrl-C` | If the composer is maximized: clears any text and unmaximizes (without interrupting). Else if composer has text and honk is idle: clears composer. Otherwise: interrupts active turn (`Action::Interrupt`). |
 | Standard Vim | `h`, `j`, `k`, `l`, `w`, `b`, `x`, `u`, `dd`, etc. for composer text manipulation. |
 
 ### Command Line Mode (`:`)
