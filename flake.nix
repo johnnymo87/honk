@@ -23,6 +23,11 @@
             ];
           };
           cargoLock.lockFile = ./Cargo.lock;
+          # Nixpkgs 26.11's Rust build hook sets RUSTONIG_SYSTEM_LIBONIG=1 so
+          # onig_sys links against system oniguruma via pkg-config instead of
+          # compiling its bundled C source under GCC 16.
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [ pkgs.oniguruma ];
           cargoBuildFlags = [ "-p" "honkd" "-p" "honk" ];
           # Real test suite needs a live goose / stub instance and is run by CI.
           doCheck = false;
