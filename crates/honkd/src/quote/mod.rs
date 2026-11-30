@@ -102,7 +102,7 @@ pub struct Pending {
 }
 
 /// What a quote loaded, for notices: "3 replies since your last prompt", "the last 5 replies".
-fn quoted_what(q: &pick::Quoted, pick: Pick) -> String {
+fn quoted_what(q: &pick::Quoted, pick: &Pick) -> String {
     match pick {
         Pick::Last { .. } => Pick::Last { n: q.count }.describe(),
         _ => {
@@ -178,17 +178,22 @@ pub fn prepare_with_stats(
 ) -> (Step, PickStats) {
     let notes = notes.map(trim::split_notes).unwrap_or_default();
     let notes_count = notes.len();
-    let since_count = pick::count_since_last_prompt(blocks);
-    let build = |p| pick::build(blocks, p, running, &fmt_time);
-    let (result, used, note) = match build(asked) {
+    let is_after = matches!(asked, Pick::After { .. });
+    let since_count = if is_after {
+        None
+    } else {
+        pick::count_since_last_prompt(blocks)
+    };
+    let build = |p: &Pick| pick::build(blocks, p, running, &fmt_time);
+    let (result, used, note) = match build(&asked) {
         Err(pick::Empty::OnePrompt) => (
-            build(Pick::Since),
+            build(&Pick::Since),
             Pick::Since,
             Some("only one prompt of yours in this session, so counting from it".to_string()),
         ),
         Err(pick::Empty::NeverSpoke) => {
             let fallback = Pick::Last { n: FALLBACK };
-            let r = build(fallback);
+            let r = build(&fallback);
             let note = r.as_ref().ok().map(|q| {
                 format!(
                     "no prompt of yours in this session, so the last {}",
@@ -197,7 +202,7 @@ pub fn prepare_with_stats(
             });
             (r.map_err(|_| pick::Empty::NoReplies), fallback, note)
         }
-        r => (r, asked, None),
+        r => (r, asked.clone(), None),
     };
     let q = match result {
         Ok(q) => q,
@@ -208,13 +213,26 @@ pub fn prepare_with_stats(
                 notes_count,
                 ..Default::default()
             };
+            let notice = if is_after {
+                format!("no new replies {}{yet}", used.describe())
+            } else {
+                format!(
+                    "no replies {}{yet}; /quote N quotes the last N replies",
+                    used.describe()
+                )
+            };
+            return (empty(Empty::NothingSince, notice, notes), stats);
+        }
+        Err(pick::Empty::AnchorNotFound) => {
+            let stats = PickStats {
+                notes_count,
+                ..Default::default()
+            };
             return (
                 empty(
                     Empty::NothingSince,
-                    format!(
-                        "no replies {}{yet}; /quote N quotes the last N replies",
-                        used.describe()
-                    ),
+                    "last quoted reply is no longer in the transcript; run /quote to start fresh"
+                        .into(),
                     notes,
                 ),
                 stats,
@@ -251,11 +269,12 @@ pub fn prepare_with_stats(
         notes_count,
     };
     let skipped_wire = stats.skipped_since_last_prompt.filter(|&n| n > 0);
+    let last_reply_id = q.replies.last().map(|r| r.id.clone());
     let note = note.or_else(|| match used {
         Pick::Last { n } if q.count < n => Some(format!("only {} replies to quote", q.count)),
         _ => None,
     });
-    let what = quoted_what(&q, used);
+    let what = quoted_what(&q, &used);
     let note = note.map(|n| format!("{n}; ")).unwrap_or_default();
     let done = |notice: String, unmatched_notes: Vec<String>| {
         Step::Done(QuoteReply {
@@ -263,6 +282,7 @@ pub fn prepare_with_stats(
             notices: vec![notice],
             unmatched_notes,
             skipped_since_last_prompt: skipped_wire,
+            last_reply_id: last_reply_id.clone(),
             ..Default::default()
         })
     };
@@ -345,6 +365,7 @@ pub fn finish(p: &Pending, answers: &[Result<trim::Answer, String>], cached: boo
             p.note, p.what
         )],
         skipped_since_last_prompt: p.skipped_since_last_prompt,
+        last_reply_id: p.quoted.replies.last().map(|r| r.id.clone()),
         ..Default::default()
     };
     let sent = trim::sendable(&p.quoted.replies);
@@ -419,11 +440,12 @@ fn valid_sid(sid: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn pick_kind_and_n(pick: Pick) -> (&'static str, Option<usize>) {
+fn pick_kind_and_n(pick: &Pick) -> (&'static str, Option<usize>) {
     match pick {
         Pick::Since => ("since", None),
         Pick::Prev => ("prev", None),
-        Pick::Last { n } => ("last", Some(n)),
+        Pick::Last { n } => ("last", Some(*n)),
+        Pick::After { .. } => ("after", None),
     }
 }
 
@@ -574,7 +596,7 @@ impl Hub {
         req: QuoteReq,
         cancel: oneshot::Receiver<()>,
     ) -> Result<QuoteReply, QuoteError> {
-        let (pick_kind, pick_n) = pick_kind_and_n(req.pick);
+        let (pick_kind, pick_n) = pick_kind_and_n(&req.pick);
         let mut log = QuoteLog {
             session_id: req.session_id.clone(),
             pick_kind,
@@ -612,6 +634,9 @@ impl Hub {
         }
         if matches!(req.pick, Pick::Last { n: 0 }) {
             return Err(QuoteError::BadRequest("pick.n must be at least 1".into()));
+        }
+        if matches!(&req.pick, Pick::After { id, .. } if id.trim().is_empty()) {
+            return Err(QuoteError::BadRequest("pick.id must not be empty".into()));
         }
         if req
             .notes
@@ -745,6 +770,7 @@ mod tests {
     fn user(t: &str) -> Block {
         Block {
             kind: Kind::User,
+            id: format!("u_{t}"),
             text: t.into(),
             created: None,
         }
@@ -752,6 +778,7 @@ mod tests {
     fn ast(t: &str, c: i64) -> Block {
         Block {
             kind: Kind::Assistant,
+            id: format!("a_{c}"),
             text: t.into(),
             created: Some(c),
         }
@@ -1212,5 +1239,135 @@ mod tests {
         ));
         assert_eq!(r_full.skipped_since_last_prompt, Some(8));
         assert!(!r_full.composer_text().contains("not searched"));
+    }
+
+    #[test]
+    fn last_reply_id_tracks_newest_picked_reply_even_when_trimmed_or_nothing_kept() {
+        let blocks = long(); // assistant ids: a_0, a_1, a_2
+        let r_full = done(prepare(&blocks, Pick::Since, true, None, false, 100, fmt));
+        assert_eq!(r_full.last_reply_id.as_deref(), Some("a_2"));
+
+        // Trimmed keeping only reply 1 (a_0): last_reply_id is still a_2 (newest picked).
+        let p = pending(prepare(
+            &blocks,
+            Pick::Since,
+            false,
+            None,
+            false,
+            100_000,
+            fmt,
+        ));
+        let r_trim = finish(
+            &p,
+            &[Ok((
+                r#"{"keep":[{"reply":1,"lines":[[1,1]],"tag":"ask"}]}"#.into(),
+                Some("m".into()),
+            ))],
+            false,
+        );
+        assert_eq!(r_trim.replies.len(), 1);
+        assert_eq!(r_trim.last_reply_id.as_deref(), Some("a_2"));
+
+        // NothingKept still returns last_reply_id so `:quote more` skips already-reviewed turns.
+        let r_nk = finish(&p, &[Ok((r#"{"keep":[]}"#.into(), None))], false);
+        assert_eq!(r_nk.empty, Some(Empty::NothingKept));
+        assert_eq!(r_nk.last_reply_id.as_deref(), Some("a_2"));
+
+        // Total trim failure (fallback untrimmed) also returns last_reply_id.
+        let r_err = finish(&p, &[Err("timeout".into())], false);
+        assert_eq!(r_err.last_reply_id.as_deref(), Some("a_2"));
+    }
+
+    #[test]
+    fn after_pick_fetches_new_replies_and_reports_empty_cleanly() {
+        let mut blocks = vec![
+            user("me"),
+            ast("first", 1),
+            user("[sw wake run=r reason=mail] mail"),
+            ast("second", 2),
+        ];
+        // Nothing new after a_2 (idle and running).
+        let (step, stats) = prepare_with_stats(
+            &blocks,
+            Pick::After {
+                id: "a_2".into(),
+                inclusive: false,
+            },
+            false,
+            None,
+            false,
+            100_000,
+            fmt,
+        );
+        let r_none = done(step);
+        assert_eq!(r_none.empty, Some(Empty::NothingSince));
+        assert_eq!(r_none.notices, vec!["no new replies since your last quote"]);
+        assert_eq!(r_none.last_reply_id, None);
+        assert_eq!(stats.skipped_since_last_prompt, None);
+
+        let r_running = done(prepare(
+            &blocks,
+            Pick::After {
+                id: "a_2".into(),
+                inclusive: false,
+            },
+            false,
+            None,
+            true,
+            100_000,
+            fmt,
+        ));
+        assert_eq!(r_running.empty, Some(Empty::NothingSince));
+        assert_eq!(
+            r_running.notices,
+            vec!["no new replies since your last quote yet"]
+        );
+
+        // Anchor missing from the transcript.
+        let r_missing = done(prepare(
+            &blocks,
+            Pick::After {
+                id: "gone".into(),
+                inclusive: false,
+            },
+            false,
+            None,
+            false,
+            100_000,
+            fmt,
+        ));
+        assert_eq!(r_missing.empty, Some(Empty::NothingSince));
+        assert_eq!(
+            r_missing.notices,
+            vec!["last quoted reply is no longer in the transcript; run /quote to start fresh"]
+        );
+        assert_eq!(r_missing.last_reply_id, None);
+
+        // New reply arrives: picked with updated last_reply_id and no skipped_since_last_prompt.
+        blocks.push(user("[sw wake run=r reason=ci] ci"));
+        blocks.push(ast("third", 3));
+        let (step, stats) = prepare_with_stats(
+            &blocks,
+            Pick::After {
+                id: "a_2".into(),
+                inclusive: false,
+            },
+            false,
+            None,
+            false,
+            100_000,
+            fmt,
+        );
+        let r_new = done(step);
+        assert_eq!(r_new.composer_text(), "# T3 (wake: ci)\n> third");
+        assert_eq!(r_new.last_reply_id.as_deref(), Some("a_3"));
+        assert_eq!(r_new.skipped_since_last_prompt, None);
+        assert_eq!(stats.skipped_since_last_prompt, None);
+        assert!(
+            r_new.notices[0].starts_with("quoted 1 reply since your last quote in full: too short"),
+            "{:?}",
+            r_new.notices
+        );
+        assert!(!r_new.notices[0].contains("/quote prev"));
     }
 }

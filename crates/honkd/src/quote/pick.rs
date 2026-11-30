@@ -22,10 +22,12 @@ pub enum Empty {
     NoReplies,
     /// `Since`, but the transcript has no prompt of yours.
     NeverSpoke,
-    /// `Since`, but no turn from your last prompt on has reply text yet.
+    /// `Since` or `After`, but no turn after the anchor has reply text yet.
     NothingSince,
     /// `Prev`, but the transcript has only one prompt of yours.
     OnePrompt,
+    /// `After { id }`, but no turn in the transcript has an assistant block with `id`.
+    AnchorNotFound,
 }
 
 /// The quoted replies and how many turns they cover.
@@ -42,6 +44,8 @@ pub struct Quoted {
 /// One picked reply: its `# <time> (<label>)` header line and its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
+    /// Message id of the first non-empty assistant block in this turn.
+    pub id: String,
     pub header: String,
     pub text: String,
     /// The run is still writing it.
@@ -57,6 +61,7 @@ struct Turn {
     is_compact: bool,
     prompt: String,
     reply: Vec<String>,
+    reply_ids: Vec<String>,
     created: Option<i64>,
 }
 
@@ -69,6 +74,7 @@ fn build_turns(blocks: &[Block]) -> Vec<Turn> {
                 is_compact: b.text.trim() == "/compact",
                 prompt: b.text.clone(),
                 reply: Vec::new(),
+                reply_ids: Vec::new(),
                 created: None,
             }),
             Kind::Assistant => {
@@ -78,6 +84,7 @@ fn build_turns(blocks: &[Block]) -> Vec<Turn> {
                         is_compact: false,
                         prompt: String::new(),
                         reply: Vec::new(),
+                        reply_ids: Vec::new(),
                         created: None,
                     });
                 }
@@ -88,6 +95,7 @@ fn build_turns(blocks: &[Block]) -> Vec<Turn> {
                         turn.created = b.created;
                     }
                     turn.reply.push(text.to_string());
+                    turn.reply_ids.push(b.id.clone());
                 }
             }
         }
@@ -115,7 +123,7 @@ pub fn count_since_last_prompt(blocks: &[Block]) -> Option<usize> {
 /// `fmt_time` formats unix seconds for the header (injected so tests don't depend on the TZ).
 pub fn build(
     blocks: &[Block],
-    pick: Pick,
+    pick: &Pick,
     running: bool,
     fmt_time: impl Fn(i64) -> Option<String>,
 ) -> Result<Quoted, Empty> {
@@ -123,7 +131,7 @@ pub fn build(
     let last_idx = turns.len().checked_sub(1);
     let mut your_prompt = None;
     let (start, n, empty) = match pick {
-        Pick::Last { n } => (0, n, Empty::NoReplies),
+        Pick::Last { n } => (0, *n, Empty::NoReplies),
         Pick::Since | Pick::Prev => {
             let back = usize::from(matches!(pick, Pick::Prev));
             let yours: Vec<usize> = turns
@@ -139,6 +147,16 @@ pub fn build(
                 return Err(Empty::OnePrompt);
             };
             your_prompt = Some(turns[start].prompt.clone());
+            (start, usize::MAX, Empty::NothingSince)
+        }
+        Pick::After { id, inclusive } => {
+            let Some(pos) = turns
+                .iter()
+                .rposition(|t| t.reply_ids.iter().any(|rid| rid == id))
+            else {
+                return Err(Empty::AnchorNotFound);
+            };
+            let start = if *inclusive { pos } else { pos + 1 };
             (start, usize::MAX, Empty::NothingSince)
         }
     };
@@ -168,6 +186,7 @@ pub fn build(
             }
             header.push_str(&format!("({label})"));
             Reply {
+                id: turn.reply_ids[0].clone(),
                 header,
                 text: turn.reply.join("\n\n"),
                 in_progress,
@@ -231,12 +250,21 @@ pub fn utc_time(secs: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn block(kind: Kind, text: &str, created: Option<i64>) -> Block {
+    fn block_id(kind: Kind, id: &str, text: &str, created: Option<i64>) -> Block {
         Block {
             kind,
+            id: id.into(),
             text: text.into(),
             created,
         }
+    }
+    fn block(kind: Kind, text: &str, created: Option<i64>) -> Block {
+        let id = match (kind, created) {
+            (Kind::User, _) => format!("u_{text}"),
+            (Kind::Assistant, Some(c)) => format!("a_{c}_{text}"),
+            (Kind::Assistant, None) => format!("a_{text}"),
+        };
+        block_id(kind, &id, text, created)
     }
     fn user(t: &str) -> Block {
         block(Kind::User, t, None)
@@ -259,7 +287,7 @@ mod tests {
             user("[sw wake run=r reason=mail] mail"),
             ast("line 1\n\nline 3", 40),
         ];
-        let q = build(&blocks, Pick::Last { n: 2 }, false, fmt).unwrap();
+        let q = build(&blocks, &Pick::Last { n: 2 }, false, fmt).unwrap();
         assert_eq!(q.count, 2);
         assert_eq!(
             q.text,
@@ -270,7 +298,7 @@ mod tests {
     #[test]
     fn joins_multiple_text_blocks_in_a_turn_and_excludes_user_text() {
         let blocks = vec![user("please do x"), ast("part one", 5), ast("part two", 6)];
-        let q = build(&blocks, Pick::Last { n: 3 }, false, fmt).unwrap();
+        let q = build(&blocks, &Pick::Last { n: 3 }, false, fmt).unwrap();
         assert_eq!(q.count, 1);
         assert_eq!(q.text, "# T5 (you)\n> part one\n>\n> part two");
     }
@@ -278,7 +306,7 @@ mod tests {
     #[test]
     fn missing_created_omits_time_and_start_turn_is_labelled() {
         let blocks = vec![block(Kind::Assistant, "hello", None)];
-        let q = build(&blocks, Pick::Last { n: 1 }, false, fmt).unwrap();
+        let q = build(&blocks, &Pick::Last { n: 1 }, false, fmt).unwrap();
         assert_eq!(q.text, "# (start)\n> hello");
     }
 
@@ -292,7 +320,7 @@ mod tests {
             user("next"),
             ast("partial", 3),
         ];
-        let q = build(&blocks, Pick::Last { n: 5 }, true, fmt).unwrap();
+        let q = build(&blocks, &Pick::Last { n: 5 }, true, fmt).unwrap();
         assert_eq!(q.count, 2);
         assert_eq!(
             q.text,
@@ -303,22 +331,22 @@ mod tests {
     #[test]
     fn running_does_not_mark_an_earlier_turn() {
         let blocks = vec![user("hi"), ast("done", 1), user("next")];
-        let q = build(&blocks, Pick::Last { n: 1 }, true, fmt).unwrap();
+        let q = build(&blocks, &Pick::Last { n: 1 }, true, fmt).unwrap();
         assert_eq!(q.text, "# T1 (you)\n> done");
     }
 
     #[test]
     fn nothing_to_quote() {
         assert_eq!(
-            build(&[], Pick::Last { n: 3 }, false, fmt),
+            build(&[], &Pick::Last { n: 3 }, false, fmt),
             Err(Empty::NoReplies)
         );
         assert_eq!(
-            build(&[user("x"), user("y")], Pick::Last { n: 3 }, false, fmt),
+            build(&[user("x"), user("y")], &Pick::Last { n: 3 }, false, fmt),
             Err(Empty::NoReplies)
         );
         assert_eq!(
-            build(&[user("x"), ast("y", 1)], Pick::Last { n: 0 }, false, fmt),
+            build(&[user("x"), ast("y", 1)], &Pick::Last { n: 0 }, false, fmt),
             Err(Empty::NoReplies)
         );
     }
@@ -358,7 +386,7 @@ mod tests {
             "{}",
             q.text
         );
-        let q = build(&blocks, Pick::Last { n: 500 }, false, fmt).unwrap();
+        let q = build(&blocks, &Pick::Last { n: 500 }, false, fmt).unwrap();
         assert_eq!(q.count, 120);
     }
 
@@ -411,22 +439,120 @@ mod tests {
             user("second"),
             ast("b", 4),
         ];
-        let q = build(&blocks, Pick::Prev, false, fmt).unwrap();
+        let q = build(&blocks, &Pick::Prev, false, fmt).unwrap();
         assert_eq!(
             q.text,
             "# T1 (you)\n> a\n\n# T2 (wake: x)\n> w\n\n# T4 (you)\n> b"
         );
         assert_eq!(q.your_prompt.as_deref(), Some("first"));
         let one = vec![user("only"), ast("a", 1)];
-        assert_eq!(build(&one, Pick::Prev, false, fmt), Err(Empty::OnePrompt));
+        assert_eq!(build(&one, &Pick::Prev, false, fmt), Err(Empty::OnePrompt));
         assert_eq!(
-            build(&[ast("a", 1)], Pick::Prev, false, fmt),
+            build(&[ast("a", 1)], &Pick::Prev, false, fmt),
             Err(Empty::NeverSpoke)
         );
     }
 
     fn since(blocks: &[Block], running: bool) -> Result<Quoted, Empty> {
-        build(blocks, Pick::Since, running, fmt)
+        build(blocks, &Pick::Since, running, fmt)
+    }
+
+    #[test]
+    fn after_picks_strictly_subsequent_replies_and_handles_edge_cases() {
+        let blocks = vec![
+            user("me"),
+            block_id(Kind::Assistant, "a1", "first part", Some(1)),
+            block_id(Kind::Assistant, "a1b", "second part", Some(2)),
+            user("/compact"),
+            block_id(Kind::Assistant, "ac", "Compaction complete", Some(3)),
+            user("[sw wake run=r reason=heartbeat] quiet"),
+            user("[sw wake run=r reason=mail] mail"),
+            block_id(Kind::Assistant, "a2", "new mail", Some(4)),
+            user("[sw wake run=r reason=ci] ci"),
+            block_id(Kind::Assistant, "a3", "streaming", Some(5)),
+        ];
+        // After the first turn's id ("a1" or "a1b"), skips /compact and silent turns.
+        let q = build(
+            &blocks,
+            &Pick::After {
+                id: "a1".into(),
+                inclusive: false,
+            },
+            true,
+            fmt,
+        )
+        .unwrap();
+        assert_eq!(q.count, 2);
+        assert_eq!(q.replies[0].id, "a2");
+        assert_eq!(q.replies[1].id, "a3");
+        assert!(q.replies[1].in_progress);
+        assert_eq!(
+            q.text,
+            "# T4 (wake: mail)\n> new mail\n\n# T5 (wake: ci, in progress)\n> streaming"
+        );
+        // Matching a later assistant block in the same turn works identically.
+        let q2 = build(
+            &blocks,
+            &Pick::After {
+                id: "a1b".into(),
+                inclusive: false,
+            },
+            true,
+            fmt,
+        )
+        .unwrap();
+        assert_eq!(q2.text, q.text);
+
+        // Nothing new after the newest reply.
+        assert_eq!(
+            build(
+                &blocks,
+                &Pick::After {
+                    id: "a3".into(),
+                    inclusive: false,
+                },
+                false,
+                fmt
+            ),
+            Err(Empty::NothingSince)
+        );
+
+        // Inclusive anchor re-includes the turn itself (e.g. when the previous quote caught it
+        // in progress and it later grew or added another assistant block in the same turn).
+        let mut grown = blocks.clone();
+        grown[9].text = "streaming finished".into();
+        grown.push(block_id(Kind::Assistant, "a3b", "shall I merge?", Some(6)));
+        let q_inc = build(
+            &grown,
+            &Pick::After {
+                id: "a3".into(),
+                inclusive: true,
+            },
+            false,
+            fmt,
+        )
+        .unwrap();
+        assert_eq!(q_inc.count, 1);
+        assert_eq!(q_inc.replies[0].id, "a3");
+        assert!(!q_inc.replies[0].in_progress);
+        assert_eq!(
+            q_inc.text,
+            "# T5 (wake: ci)\n> streaming finished\n>\n> shall I merge?"
+        );
+
+        // Unknown anchor id.
+        assert_eq!(
+            build(
+                &blocks,
+                &Pick::After {
+                    id: "missing".into(),
+                    inclusive: false,
+                },
+                false,
+                fmt
+            ),
+            Err(Empty::AnchorNotFound)
+        );
     }
 
     #[test]

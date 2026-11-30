@@ -7,7 +7,7 @@ pub const METHOD: &str = "_honk/quote";
 pub const CANCEL: &str = "_honk/quote/cancel";
 
 /// Which replies to quote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Pick {
     /// Every reply from your last prompt on, the reply to it included.
@@ -16,25 +16,35 @@ pub enum Pick {
     Prev,
     /// The last `n` replies.
     Last { n: usize },
+    /// Every reply strictly after the turn containing assistant message `id` (or starting with
+    /// that turn when `inclusive` is true, e.g. when the previous quote ended on an in-progress
+    /// reply that may have grown since).
+    After {
+        id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inclusive: bool,
+    },
 }
 
 impl Pick {
-    /// For notices: "since your last prompt", "the last 5 replies".
-    pub fn describe(self) -> String {
+    /// For notices: "since your last prompt", "the last 5 replies", "since your last quote".
+    pub fn describe(&self) -> String {
         match self {
             Pick::Last { n: 1 } => "the last reply".into(),
             Pick::Last { n } => format!("the last {n} replies"),
             Pick::Since => "since your last prompt".into(),
             Pick::Prev => "since your previous prompt".into(),
+            Pick::After { .. } => "since your last quote".into(),
         }
     }
 
     /// The untrimmed `/quote` command for the same replies.
-    pub fn full_form(self) -> String {
+    pub fn full_form(&self) -> String {
         match self {
             Pick::Last { n } => format!("/quote full {n}"),
             Pick::Since => "/quote full".to_string(),
             Pick::Prev => "/quote full prev".to_string(),
+            Pick::After { .. } => ":quote more full".to_string(),
         }
     }
 }
@@ -111,6 +121,10 @@ pub struct QuoteReply {
     /// you have not prompted in the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_since_last_prompt: Option<usize>,
+    /// Assistant message id of the newest reply picked (before trimming), so a follow-up
+    /// `Pick::After { id }` can fetch only replies that arrived after this quote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reply_id: Option<String>,
 }
 
 /// `text` as quote lines: `> line`, and a bare `>` for a blank line.
@@ -245,6 +259,37 @@ mod tests {
         let r: QuoteReq =
             serde_json::from_value(json!({"sessionId": "s", "pick": {"kind": "prev"}})).unwrap();
         assert_eq!(r.pick, Pick::Prev);
+        let r: QuoteReq = serde_json::from_value(json!({
+            "sessionId": "s", "pick": {"kind": "after", "id": "msg_42"}
+        }))
+        .unwrap();
+        assert_eq!(
+            r.pick,
+            Pick::After {
+                id: "msg_42".into(),
+                inclusive: false,
+            }
+        );
+        assert_eq!(r.pick.describe(), "since your last quote");
+        assert_eq!(r.pick.full_form(), ":quote more full");
+        // `inclusive: false` is omitted when serializing; `inclusive: true` round-trips.
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v["pick"].get("inclusive").is_none());
+        let r_inc: QuoteReq = serde_json::from_value(json!({
+            "sessionId": "s", "pick": {"kind": "after", "id": "msg_42", "inclusive": true}
+        }))
+        .unwrap();
+        assert_eq!(
+            r_inc.pick,
+            Pick::After {
+                id: "msg_42".into(),
+                inclusive: true,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&r_inc).unwrap()["pick"]["inclusive"],
+            true
+        );
     }
 
     #[test]
@@ -266,6 +311,7 @@ mod tests {
         assert!(v["replies"][0].get("prefills").is_none());
         assert!(v.get("unmatchedNotes").is_none());
         assert!(v.get("skippedSinceLastPrompt").is_none());
+        assert!(v.get("lastReplyId").is_none());
 
         let r2 = QuoteReply {
             replies: vec![QuotedReply {
@@ -276,14 +322,16 @@ mod tests {
             }],
             unmatched_notes: vec!["leftover".into()],
             skipped_since_last_prompt: Some(8),
+            last_reply_id: Some("msg_9".into()),
             ..Default::default()
         };
         let v2 = serde_json::to_value(&r2).unwrap();
         assert_eq!(v2["replies"][0]["prefills"], json!(["yes", null]));
         assert_eq!(v2["unmatchedNotes"], json!(["leftover"]));
         assert_eq!(v2["skippedSinceLastPrompt"], json!(8));
+        assert_eq!(v2["lastReplyId"], json!("msg_9"));
 
-        // Backward compatibility: older honkd omits `skippedSinceLastPrompt`.
+        // Backward compatibility: older honkd omits `skippedSinceLastPrompt` and `lastReplyId`.
         let parsed: QuoteReply = serde_json::from_value(json!({
             "summary": null,
             "replies": [],
@@ -294,6 +342,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(parsed.skipped_since_last_prompt, None);
+        assert_eq!(parsed.last_reply_id, None);
     }
 
     #[test]
