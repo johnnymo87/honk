@@ -635,7 +635,7 @@ impl Hub {
         if matches!(req.pick, Pick::Last { n: 0 }) {
             return Err(QuoteError::BadRequest("pick.n must be at least 1".into()));
         }
-        if matches!(&req.pick, Pick::After { id } if id.trim().is_empty()) {
+        if matches!(&req.pick, Pick::After { id, .. } if id.trim().is_empty()) {
             return Err(QuoteError::BadRequest("pick.id must not be empty".into()));
         }
         if req
@@ -1289,7 +1289,10 @@ mod tests {
         // Nothing new after a_2 (idle and running).
         let (step, stats) = prepare_with_stats(
             &blocks,
-            Pick::After { id: "a_2".into() },
+            Pick::After {
+                id: "a_2".into(),
+                inclusive: false,
+            },
             false,
             None,
             false,
@@ -1304,7 +1307,10 @@ mod tests {
 
         let r_running = done(prepare(
             &blocks,
-            Pick::After { id: "a_2".into() },
+            Pick::After {
+                id: "a_2".into(),
+                inclusive: false,
+            },
             false,
             None,
             true,
@@ -1317,10 +1323,13 @@ mod tests {
             vec!["no new replies since your last quote yet"]
         );
 
-        // Anchor missing (e.g. undone).
+        // Anchor missing from the transcript.
         let r_missing = done(prepare(
             &blocks,
-            Pick::After { id: "gone".into() },
+            Pick::After {
+                id: "gone".into(),
+                inclusive: false,
+            },
             false,
             None,
             false,
@@ -1339,7 +1348,10 @@ mod tests {
         blocks.push(ast("third", 3));
         let (step, stats) = prepare_with_stats(
             &blocks,
-            Pick::After { id: "a_2".into() },
+            Pick::After {
+                id: "a_2".into(),
+                inclusive: false,
+            },
             false,
             None,
             false,

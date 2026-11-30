@@ -643,4 +643,43 @@ async fn after_pick_returns_only_replies_after_last_reply_id() {
             .unwrap()
             .ends_with(" (wake: ci)")
     );
+
+    // `inclusive: true` re-includes the anchor turn itself (used when the previous quote caught
+    // a streaming turn that later grew).
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .unwrap();
+    let reply_part2 = json!({
+        "seq": 102, "id": null,
+        "frame": {
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": { "sessionId": sid, "update": {
+                "sessionUpdate": "agent_message_chunk", "messageId": "a3b",
+                "content": { "type": "text", "text": "Also bumped the lockfile." },
+                "_meta": { "goose": { "created": 1_795_121_520 } }
+            } }
+        }
+    });
+    writeln!(file, "{reply_part2}").unwrap();
+    drop(file);
+
+    let inc = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "after", "id": "a3", "inclusive": true } }),
+        )
+        .await;
+    assert_eq!(inc["result"]["empty"], Value::Null, "{inc}");
+    assert_eq!(inc["result"]["lastReplyId"], "a3", "{inc}");
+    let inc_replies = inc["result"]["replies"].as_array().unwrap();
+    assert_eq!(inc_replies.len(), 1);
+    assert_eq!(
+        inc_replies[0]["passages"],
+        json!([[
+            "CI is green, ready to merge?",
+            "",
+            "Also bumped the lockfile."
+        ]])
+    );
 }

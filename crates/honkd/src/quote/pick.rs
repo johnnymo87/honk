@@ -149,14 +149,15 @@ pub fn build(
             your_prompt = Some(turns[start].prompt.clone());
             (start, usize::MAX, Empty::NothingSince)
         }
-        Pick::After { id } => {
+        Pick::After { id, inclusive } => {
             let Some(pos) = turns
                 .iter()
                 .rposition(|t| t.reply_ids.iter().any(|rid| rid == id))
             else {
                 return Err(Empty::AnchorNotFound);
             };
-            (pos + 1, usize::MAX, Empty::NothingSince)
+            let start = if *inclusive { pos } else { pos + 1 };
+            (start, usize::MAX, Empty::NothingSince)
         }
     };
     let eligible: Vec<(usize, &Turn)> = turns
@@ -471,7 +472,16 @@ mod tests {
             block_id(Kind::Assistant, "a3", "streaming", Some(5)),
         ];
         // After the first turn's id ("a1" or "a1b"), skips /compact and silent turns.
-        let q = build(&blocks, &Pick::After { id: "a1".into() }, true, fmt).unwrap();
+        let q = build(
+            &blocks,
+            &Pick::After {
+                id: "a1".into(),
+                inclusive: false,
+            },
+            true,
+            fmt,
+        )
+        .unwrap();
         assert_eq!(q.count, 2);
         assert_eq!(q.replies[0].id, "a2");
         assert_eq!(q.replies[1].id, "a3");
@@ -481,13 +491,53 @@ mod tests {
             "# T4 (wake: mail)\n> new mail\n\n# T5 (wake: ci, in progress)\n> streaming"
         );
         // Matching a later assistant block in the same turn works identically.
-        let q2 = build(&blocks, &Pick::After { id: "a1b".into() }, true, fmt).unwrap();
+        let q2 = build(
+            &blocks,
+            &Pick::After {
+                id: "a1b".into(),
+                inclusive: false,
+            },
+            true,
+            fmt,
+        )
+        .unwrap();
         assert_eq!(q2.text, q.text);
 
         // Nothing new after the newest reply.
         assert_eq!(
-            build(&blocks, &Pick::After { id: "a3".into() }, false, fmt),
+            build(
+                &blocks,
+                &Pick::After {
+                    id: "a3".into(),
+                    inclusive: false,
+                },
+                false,
+                fmt
+            ),
             Err(Empty::NothingSince)
+        );
+
+        // Inclusive anchor re-includes the turn itself (e.g. when the previous quote caught it
+        // in progress and it later grew or added another assistant block in the same turn).
+        let mut grown = blocks.clone();
+        grown[9].text = "streaming finished".into();
+        grown.push(block_id(Kind::Assistant, "a3b", "shall I merge?", Some(6)));
+        let q_inc = build(
+            &grown,
+            &Pick::After {
+                id: "a3".into(),
+                inclusive: true,
+            },
+            false,
+            fmt,
+        )
+        .unwrap();
+        assert_eq!(q_inc.count, 1);
+        assert_eq!(q_inc.replies[0].id, "a3");
+        assert!(!q_inc.replies[0].in_progress);
+        assert_eq!(
+            q_inc.text,
+            "# T5 (wake: ci)\n> streaming finished\n>\n> shall I merge?"
         );
 
         // Unknown anchor id.
@@ -495,7 +545,8 @@ mod tests {
             build(
                 &blocks,
                 &Pick::After {
-                    id: "missing".into()
+                    id: "missing".into(),
+                    inclusive: false,
                 },
                 false,
                 fmt

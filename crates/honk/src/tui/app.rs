@@ -139,6 +139,9 @@ pub struct App {
     /// Assistant message id of the newest reply covered by the last `/quote` in this view,
     /// used by `:quote more`.
     pub last_quote_id: Option<String>,
+    /// True when the newest reply of the last `/quote` was still in progress (streaming), so
+    /// `:quote more` re-includes that turn via `inclusive: true` to pick up the rest of it.
+    pub last_quote_in_progress: bool,
     /// True when a `/quote` succeeded in this view without honkd returning `lastReplyId`
     /// (deploy skew against an older honkd).
     last_quote_missing_id: bool,
@@ -275,6 +278,7 @@ impl App {
             trim_rx: Some(trim_rx),
             trim_drawn_secs: None,
             last_quote_id: None,
+            last_quote_in_progress: false,
             last_quote_missing_id: false,
         }
     }
@@ -768,7 +772,13 @@ impl App {
                     self.transcript.apply_notice(Notice::warning(msg));
                     return;
                 };
-                (Pick::After { id }, true)
+                (
+                    Pick::After {
+                        id,
+                        inclusive: self.last_quote_in_progress,
+                    },
+                    true,
+                )
             }
         };
         if trim && self.trim.is_some() {
@@ -1021,6 +1031,7 @@ impl App {
         };
         if let Some(id) = reply.last_reply_id.clone() {
             self.last_quote_id = Some(id);
+            self.last_quote_in_progress = reply.replies.last().is_some_and(|r| r.in_progress);
             self.last_quote_missing_id = false;
         } else if !reply.replies.is_empty() {
             self.last_quote_missing_id = true;
@@ -1207,8 +1218,13 @@ impl App {
                 {
                     self.cwd = Some(cwd.to_string());
                 }
-                if let Some(id) = result.get("sessionId").and_then(Value::as_str) {
+                if let Some(id) = result.get("sessionId").and_then(Value::as_str)
+                    && id != self.session_id
+                {
                     self.session_id = id.to_string();
+                    self.last_quote_id = None;
+                    self.last_quote_in_progress = false;
+                    self.last_quote_missing_id = false;
                 }
                 self.update_terminal_title();
             }
@@ -3345,10 +3361,16 @@ mod tests {
         app.composer.cursor = edtui::Index2::new(1, 3);
         app.composer_scroll = 2;
 
-        // `:quote more` sends Pick::After { id: "a2" } without touching the composer.
+        // `:quote more` sends Pick::After { id: "a2", inclusive: false } without touching the composer.
         app.execute_app_command("quote more");
         let t = app.trim.as_ref().expect("pending :quote more");
-        assert_eq!(t.req.pick, Pick::After { id: "a2".into() });
+        assert_eq!(
+            t.req.pick,
+            Pick::After {
+                id: "a2".into(),
+                inclusive: false,
+            }
+        );
         assert!(!t.req.full);
         assert!(t.append);
         assert_eq!(t.req.notes, None);
@@ -3398,7 +3420,10 @@ mod tests {
         app.execute_app_command("quote more");
         assert_eq!(
             app.trim.as_ref().unwrap().req.pick,
-            Pick::After { id: "a3".into() }
+            Pick::After {
+                id: "a3".into(),
+                inclusive: false,
+            }
         );
         answer(
             &mut app,
@@ -3430,7 +3455,14 @@ mod tests {
         ] {
             app.execute_app_command(cmd);
             let t = app.trim.as_ref().expect(cmd);
-            assert_eq!(t.req.pick, Pick::After { id: "a1".into() }, "{cmd}");
+            assert_eq!(
+                t.req.pick,
+                Pick::After {
+                    id: "a1".into(),
+                    inclusive: false,
+                },
+                "{cmd}"
+            );
             assert!(t.req.full, "{cmd}");
             assert!(t.append, "{cmd}");
             app.trim = None;
@@ -3476,7 +3508,13 @@ mod tests {
         app.composer_maximized = false;
         submit(&mut app);
         let t = app.trim.as_ref().unwrap();
-        assert_eq!(t.req.pick, Pick::After { id: "a1".into() });
+        assert_eq!(
+            t.req.pick,
+            Pick::After {
+                id: "a1".into(),
+                inclusive: false,
+            }
+        );
         assert!(app.is_composer_empty());
         answer(
             &mut app,
@@ -3490,6 +3528,54 @@ mod tests {
         assert!(app.composer_maximized);
         assert_eq!(app.composer.mode, EditorMode::Normal);
         assert_eq!(app.last_quote_id.as_deref(), Some("a2"));
+        assert!(!app.last_quote_in_progress);
+    }
+
+    #[test]
+    fn test_quote_more_reincludes_in_progress_turn_until_complete() {
+        let (mut app, _rx) = quote_app();
+        app.execute_app_command("quote");
+        let mut streaming = quoted("# 11-19 10:05 (you, in progress) · untrimmed", &["partial"]);
+        streaming.in_progress = true;
+        answer(
+            &mut app,
+            Ok(QuoteReply {
+                replies: vec![streaming],
+                last_reply_id: Some("a1".into()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(app.last_quote_id.as_deref(), Some("a1"));
+        assert!(app.last_quote_in_progress);
+
+        // Next `:quote more` asks with inclusive: true so the finished turn isn't lost.
+        app.execute_app_command("quote more");
+        assert_eq!(
+            app.trim.as_ref().unwrap().req.pick,
+            Pick::After {
+                id: "a1".into(),
+                inclusive: true,
+            }
+        );
+        answer(
+            &mut app,
+            Ok(QuoteReply {
+                replies: vec![quoted("# 11-19 10:05 (you)", &["partial finished"])],
+                last_reply_id: Some("a1".into()),
+                ..Default::default()
+            }),
+        );
+        assert!(!app.last_quote_in_progress);
+
+        // Once complete, the next `:quote more` uses inclusive: false.
+        app.execute_app_command("quote more");
+        assert_eq!(
+            app.trim.as_ref().unwrap().req.pick,
+            Pick::After {
+                id: "a1".into(),
+                inclusive: false,
+            }
+        );
     }
 
     #[test]

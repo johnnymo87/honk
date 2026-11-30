@@ -16,8 +16,14 @@ pub enum Pick {
     Prev,
     /// The last `n` replies.
     Last { n: usize },
-    /// Every reply strictly after the turn containing assistant message `id`.
-    After { id: String },
+    /// Every reply strictly after the turn containing assistant message `id` (or starting with
+    /// that turn when `inclusive` is true, e.g. when the previous quote ended on an in-progress
+    /// reply that may have grown since).
+    After {
+        id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inclusive: bool,
+    },
 }
 
 impl Pick {
@@ -260,11 +266,30 @@ mod tests {
         assert_eq!(
             r.pick,
             Pick::After {
-                id: "msg_42".into()
+                id: "msg_42".into(),
+                inclusive: false,
             }
         );
         assert_eq!(r.pick.describe(), "since your last quote");
         assert_eq!(r.pick.full_form(), ":quote more full");
+        // `inclusive: false` is omitted when serializing; `inclusive: true` round-trips.
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v["pick"].get("inclusive").is_none());
+        let r_inc: QuoteReq = serde_json::from_value(json!({
+            "sessionId": "s", "pick": {"kind": "after", "id": "msg_42", "inclusive": true}
+        }))
+        .unwrap();
+        assert_eq!(
+            r_inc.pick,
+            Pick::After {
+                id: "msg_42".into(),
+                inclusive: true,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&r_inc).unwrap()["pick"]["inclusive"],
+            true
+        );
     }
 
     #[test]
