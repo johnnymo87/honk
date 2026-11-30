@@ -164,8 +164,8 @@ pub fn paste(state: &mut EditorState, handler: &edtui::EditorEventHandler, text:
     }
 }
 
-/// Workaround for an upstream edtui 0.11 bug (`preiter93/edtui`, unfixed as of 0.11.9;
-/// no upstream issue filed yet): `delete_selection` sets `state.cursor = selection.start()`
+/// Workaround for an upstream edtui 0.11 bug (https://github.com/preiter93/edtui/issues/82,
+/// unfixed as of 0.11.9 / main): `delete_selection` sets `state.cursor = selection.start()`
 /// and clamps the column *before* calling `selection.extract_from(&mut state.lines)`, and
 /// never clamps `cursor.row` afterwards. When a visual-line selection covering the trailing
 /// lines is deleted (`VGd`) or changed (`VGc`), `cursor.row == lines.len()` is left out of
