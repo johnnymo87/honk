@@ -107,6 +107,10 @@ pub struct QuoteReply {
     /// Notes from `req.notes` that matched no kept passage, in original order. Never dropped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmatched_notes: Vec<String>,
+    /// Eligible replies since your last prompt not covered by this pick. Omitted when 0 or when
+    /// you have not prompted in the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_since_last_prompt: Option<usize>,
 }
 
 /// `text` as quote lines: `> line`, and a bare `>` for a blank line.
@@ -138,10 +142,33 @@ impl QuoteReply {
             })
     }
 
+    /// `#` notice line warning that earlier replies since your last prompt were not searched,
+    /// shown next to `# unmatched notes` when trimming left at least one note unmatched and
+    /// `skipped_since_last_prompt > 0`.
+    fn skipped_hint(&self) -> Option<String> {
+        if self.unmatched_notes.is_empty() {
+            return None;
+        }
+        let trimmed = self.summary.is_some() || self.empty == Some(Empty::NothingKept);
+        if !trimmed {
+            return None;
+        }
+        let n = self.skipped_since_last_prompt.filter(|&n| n > 0)?;
+        let (noun, verb) = if n == 1 {
+            ("earlier reply", "was")
+        } else {
+            ("earlier replies", "were")
+        };
+        Some(format!(
+            "# {n} {noun} since your last prompt {verb} not searched; try /quote"
+        ))
+    }
+
     /// The text honk chat loads into its composer: the summary line, then each reply's header
     /// and its passages quoted (with any prefilled answer below its `> ` block and `# …`
-    /// between passages), followed by any unmatched notes. Empty when nothing was quoted and
-    /// there are no unmatched notes.
+    /// between passages), followed by any unmatched notes (and a `#` hint when trimming left
+    /// notes unmatched while skipping earlier replies since your last prompt). Empty when nothing
+    /// was quoted and there are no unmatched notes.
     pub fn composer_text(&self) -> String {
         let mut blocks: Vec<String> = Vec::new();
         if let Some(s) = &self.summary {
@@ -181,10 +208,13 @@ impl QuoteReply {
             } else {
                 "\n"
             };
-            blocks.push(format!(
-                "# unmatched notes\n{}",
-                self.unmatched_notes.join(sep)
-            ));
+            let mut block = String::from("# unmatched notes\n");
+            if let Some(hint) = self.skipped_hint() {
+                block.push_str(&hint);
+                block.push('\n');
+            }
+            block.push_str(&self.unmatched_notes.join(sep));
+            blocks.push(block);
         }
         blocks.join("\n\n")
     }
@@ -235,6 +265,7 @@ mod tests {
         assert_eq!(v["summary"], serde_json::Value::Null);
         assert!(v["replies"][0].get("prefills").is_none());
         assert!(v.get("unmatchedNotes").is_none());
+        assert!(v.get("skippedSinceLastPrompt").is_none());
 
         let r2 = QuoteReply {
             replies: vec![QuotedReply {
@@ -244,11 +275,25 @@ mod tests {
                 in_progress: false,
             }],
             unmatched_notes: vec!["leftover".into()],
+            skipped_since_last_prompt: Some(8),
             ..Default::default()
         };
         let v2 = serde_json::to_value(&r2).unwrap();
         assert_eq!(v2["replies"][0]["prefills"], json!(["yes", null]));
         assert_eq!(v2["unmatchedNotes"], json!(["leftover"]));
+        assert_eq!(v2["skippedSinceLastPrompt"], json!(8));
+
+        // Backward compatibility: older honkd omits `skippedSinceLastPrompt`.
+        let parsed: QuoteReply = serde_json::from_value(json!({
+            "summary": null,
+            "replies": [],
+            "notices": [],
+            "warnings": [],
+            "empty": null,
+            "model": null
+        }))
+        .unwrap();
+        assert_eq!(parsed.skipped_since_last_prompt, None);
     }
 
     #[test]
@@ -306,5 +351,96 @@ mod tests {
             only_notes.composer_text(),
             "# unmatched notes\nline 1\n  cont\n\nsecond"
         );
+    }
+
+    #[test]
+    fn composer_text_adds_skipped_hint_only_when_trimmed_unmatched_and_skipped() {
+        // Trimmed + unmatched notes + skipped > 1 -> plural hint next to `# unmatched notes`.
+        let plural = QuoteReply {
+            summary: Some("# honk: trimmed".into()),
+            replies: vec![QuotedReply {
+                header: "# T1 (wake: x) · ask".into(),
+                passages: vec![vec!["ship v2?".into()]],
+                prefills: vec![],
+                in_progress: false,
+            }],
+            unmatched_notes: vec!["note 1".into(), "note 2".into()],
+            skipped_since_last_prompt: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(
+            plural.composer_text(),
+            "# honk: trimmed\n\n\
+             # T1 (wake: x) · ask\n> ship v2?\n\n\
+             # unmatched notes\n\
+             # 8 earlier replies since your last prompt were not searched; try /quote\n\
+             note 1\nnote 2"
+        );
+
+        // Singular (1 skipped).
+        let singular = QuoteReply {
+            summary: Some("# honk: trimmed".into()),
+            unmatched_notes: vec!["note 1".into()],
+            skipped_since_last_prompt: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            singular.composer_text(),
+            "# honk: trimmed\n\n\
+             # unmatched notes\n\
+             # 1 earlier reply since your last prompt was not searched; try /quote\n\
+             note 1"
+        );
+
+        // NothingKept + unmatched notes + skipped > 0 -> still shows hint.
+        let nothing_kept = QuoteReply {
+            empty: Some(Empty::NothingKept),
+            unmatched_notes: vec!["note 1".into()],
+            skipped_since_last_prompt: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(
+            nothing_kept.composer_text(),
+            "# unmatched notes\n\
+             # 5 earlier replies since your last prompt were not searched; try /quote\n\
+             note 1"
+        );
+
+        // No hint when skipped is None or 0.
+        let zero = QuoteReply {
+            summary: Some("# honk: trimmed".into()),
+            unmatched_notes: vec!["note 1".into()],
+            skipped_since_last_prompt: Some(0),
+            ..Default::default()
+        };
+        assert!(!zero.composer_text().contains("not searched"));
+
+        // No hint when there are no unmatched notes.
+        let all_matched = QuoteReply {
+            summary: Some("# honk: trimmed".into()),
+            replies: vec![QuotedReply {
+                header: "# T1 (wake: x) · ask".into(),
+                passages: vec![vec!["ship v2?".into()]],
+                prefills: vec![Some("yes".into())],
+                in_progress: false,
+            }],
+            skipped_since_last_prompt: Some(8),
+            ..Default::default()
+        };
+        assert!(!all_matched.composer_text().contains("not searched"));
+
+        // No hint when untrimmed (e.g. `/quote full N -- <notes>` or trim failure).
+        let untrimmed = QuoteReply {
+            replies: vec![QuotedReply {
+                header: "# T1 (wake: x)".into(),
+                passages: vec![vec!["ship v2?".into()]],
+                prefills: vec![],
+                in_progress: false,
+            }],
+            unmatched_notes: vec!["note 1".into()],
+            skipped_since_last_prompt: Some(8),
+            ..Default::default()
+        };
+        assert!(!untrimmed.composer_text().contains("not searched"));
     }
 }
