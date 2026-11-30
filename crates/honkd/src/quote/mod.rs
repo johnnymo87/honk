@@ -94,6 +94,8 @@ pub struct Pending {
     pub what: String,
     /// Split notes from `req.notes` (empty when no notes were passed).
     pub notes: Vec<String>,
+    /// Eligible replies since the user's last prompt not covered by this pick (when > 0).
+    pub skipped_since_last_prompt: Option<usize>,
     pub batches: Vec<std::ops::Range<usize>>,
     pub prompts: Vec<String>,
     pub key: u64,
@@ -248,6 +250,7 @@ pub fn prepare_with_stats(
             .sum(),
         notes_count,
     };
+    let skipped_wire = stats.skipped_since_last_prompt.filter(|&n| n > 0);
     let note = note.or_else(|| match used {
         Pick::Last { n } if q.count < n => Some(format!("only {} replies to quote", q.count)),
         _ => None,
@@ -259,6 +262,7 @@ pub fn prepare_with_stats(
             replies: untrimmed(&q),
             notices: vec![notice],
             unmatched_notes,
+            skipped_since_last_prompt: skipped_wire,
             ..Default::default()
         })
     };
@@ -299,6 +303,7 @@ pub fn prepare_with_stats(
             note,
             what,
             notes,
+            skipped_since_last_prompt: skipped_wire,
             batches,
             prompts,
             key,
@@ -339,6 +344,7 @@ pub fn finish(p: &Pending, answers: &[Result<trim::Answer, String>], cached: boo
             "{}trimmed {} to what needs you{with_notes}{how}",
             p.note, p.what
         )],
+        skipped_since_last_prompt: p.skipped_since_last_prompt,
         ..Default::default()
     };
     let sent = trim::sendable(&p.quoted.replies);
@@ -1112,5 +1118,99 @@ mod tests {
         assert_eq!(stats_never.replies_picked, 1);
         assert_eq!(stats_never.skipped_since_last_prompt, None);
         assert_eq!(stats_never.lines_total, 2);
+    }
+
+    #[test]
+    fn quote_reply_surfaces_skipped_since_last_prompt_only_when_positive() {
+        let mut blocks = vec![user("old"), ast("old reply", 100), user("latest")];
+        for i in 0..11 {
+            blocks.push(user("[sw wake run=r reason=mail] mail"));
+            blocks.push(ast(&format!("r{i} line 1\nr{i} line 2"), 1000 + i * 60));
+        }
+
+        // `/quote 3` with notes when 11 replies exist since last prompt -> 8 skipped.
+        let p = pending(prepare(
+            &blocks,
+            Pick::Last { n: 3 },
+            false,
+            Some("note about reply 4"),
+            false,
+            100_000,
+            fmt,
+        ));
+        assert_eq!(p.skipped_since_last_prompt, Some(8));
+        let r = finish(
+            &p,
+            &[Ok((
+                r#"{"keep":[{"reply":1,"tag":"ask","passages":[{"lines":[[1,1]]}]}]}"#.into(),
+                Some("m".into()),
+            ))],
+            false,
+        );
+        assert_eq!(r.skipped_since_last_prompt, Some(8));
+        assert!(
+            r.composer_text().contains(
+                "# unmatched notes\n\
+                 # 8 earlier replies since your last prompt were not searched; try /quote\n\
+                 note about reply 4"
+            ),
+            "{}",
+            r.composer_text()
+        );
+
+        // NothingKept still preserves `skipped_since_last_prompt` and renders the hint.
+        let r_nk = finish(
+            &p,
+            &[Ok((r#"{"keep":[]}"#.into(), Some("m".into())))],
+            false,
+        );
+        assert_eq!(r_nk.skipped_since_last_prompt, Some(8));
+        assert!(
+            r_nk.composer_text().contains(
+                "# 8 earlier replies since your last prompt were not searched; try /quote"
+            ),
+            "{}",
+            r_nk.composer_text()
+        );
+
+        // Plain `/quote` (`Since`) and `/quote prev` (`Prev`) skip 0 -> omitted (`None`).
+        let p_since = pending(prepare(
+            &blocks,
+            Pick::Since,
+            false,
+            Some("note"),
+            false,
+            100_000,
+            fmt,
+        ));
+        assert_eq!(p_since.skipped_since_last_prompt, None);
+        let r_since = finish(&p_since, &[Ok((r#"{"keep":[]}"#.into(), None))], false);
+        assert_eq!(r_since.skipped_since_last_prompt, None);
+        assert!(!r_since.composer_text().contains("not searched"));
+
+        let p_prev = pending(prepare(
+            &blocks,
+            Pick::Prev,
+            false,
+            Some("note"),
+            false,
+            100_000,
+            fmt,
+        ));
+        assert_eq!(p_prev.skipped_since_last_prompt, None);
+
+        // `/quote full 3` carries `skipped_since_last_prompt: Some(8)` on the wire,
+        // but `composer_text()` does not claim replies were "not searched".
+        let r_full = done(prepare(
+            &blocks,
+            Pick::Last { n: 3 },
+            true,
+            Some("note"),
+            false,
+            100_000,
+            fmt,
+        ));
+        assert_eq!(r_full.skipped_since_last_prompt, Some(8));
+        assert!(!r_full.composer_text().contains("not searched"));
     }
 }

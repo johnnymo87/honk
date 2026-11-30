@@ -223,6 +223,10 @@ async fn trimmed_quote_with_notes_prefills_returns_unmatched_and_separates_cache
     assert!(replies[0].get("prefills").is_none(), "{replies:?}");
     assert_eq!(replies[1]["prefills"], json!(["yes, proceed"]));
     assert_eq!(r["unmatchedNotes"], json!(["ask Sam about certs"]));
+    assert!(
+        r.get("skippedSinceLastPrompt").is_none(),
+        "plain since skips nothing: {r}"
+    );
 
     let prompts = sent(&fake, "session/prompt");
     assert_eq!(prompts.len(), 1);
@@ -351,10 +355,16 @@ async fn quote_emits_structured_info_and_warn_logs_without_raw_text() {
     });
     let res = v.call("_honk/quote", req.clone()).await;
     assert!(res.get("result").is_some(), "{res}");
+    assert_eq!(res["result"]["skippedSinceLastPrompt"], json!(3), "{res}");
 
     // 2. Same request hits cache.
     let res_cached = v.call("_honk/quote", req).await;
     assert!(res_cached.get("result").is_some(), "{res_cached}");
+    assert_eq!(
+        res_cached["result"]["skippedSinceLastPrompt"],
+        json!(3),
+        "{res_cached}"
+    );
 
     // 3. Trim failure (non-JSON answer) -> INFO with warnings field.
     fake.script_prompt(vec!["not valid json".into()]);

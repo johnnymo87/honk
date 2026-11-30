@@ -3064,6 +3064,67 @@ mod tests {
     }
 
     #[test]
+    fn test_quote_n_with_unmatched_notes_shows_skipped_hint_in_composer() {
+        let (mut app, _rx) = quote_app();
+        app.set_composer_text("/quote 3\nnote about earlier reply");
+        app.composer.mode = EditorMode::Normal;
+        submit(&mut app);
+        answer(
+            &mut app,
+            Ok(QuoteReply {
+                summary: Some("# honk: trimmed".into()),
+                replies: vec![quoted("# T1 (wake: mail) · ask", &["ship v2?"])],
+                unmatched_notes: vec!["note about earlier reply".into()],
+                skipped_since_last_prompt: Some(8),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            app.get_composer_text(),
+            "# honk: trimmed\n\n\
+             # T1 (wake: mail) · ask\n> ship v2?\n\n\
+             # unmatched notes\n\
+             # 8 earlier replies since your last prompt were not searched; try /quote\n\
+             note about earlier reply"
+        );
+
+        // No warning when all notes matched even if replies were skipped.
+        let (mut app, _rx) = quote_app();
+        app.set_composer_text("/quote 3\nyes");
+        app.composer.mode = EditorMode::Normal;
+        submit(&mut app);
+        let mut rep = quoted("# T1 (wake: mail) · ask", &["ship v2?"]);
+        rep.prefills = vec![Some("yes".into())];
+        answer(
+            &mut app,
+            Ok(QuoteReply {
+                summary: Some("# honk: trimmed".into()),
+                replies: vec![rep],
+                skipped_since_last_prompt: Some(8),
+                ..Default::default()
+            }),
+        );
+        assert!(!app.get_composer_text().contains("not searched"));
+
+        // No warning for plain `/quote` (nothing skipped).
+        let (mut app, _rx) = quote_app();
+        app.set_composer_text("/quote\nleftover");
+        app.composer.mode = EditorMode::Normal;
+        submit(&mut app);
+        answer(
+            &mut app,
+            Ok(QuoteReply {
+                summary: Some("# honk: trimmed".into()),
+                replies: vec![quoted("# T1 (wake: mail) · ask", &["ship v2?"])],
+                unmatched_notes: vec!["leftover".into()],
+                skipped_since_last_prompt: None,
+                ..Default::default()
+            }),
+        );
+        assert!(!app.get_composer_text().contains("not searched"));
+    }
+
+    #[test]
     fn test_colon_quote_uses_pretyped_composer_with_dash_and_restores_on_cancel_error_or_old_honkd()
     {
         // Plain `:quote` keeps composer draft below unchanged.
