@@ -273,6 +273,219 @@ async fn cancel_stops_the_model_calls_and_cleans_up() {
         .unwrap()
         .to_string();
     wait_until("archived", || fake.archived_sessions().contains(&oneshot)).await;
+    let logs = wait_quote_logs(&h, 1).await;
+    assert_eq!(logs[0]["level"], "WARN");
+    assert_eq!(logs[0]["fields"]["quoteId"], "q3");
+    assert_eq!(logs[0]["fields"]["error_code"], -32800);
+    assert_eq!(logs[0]["fields"]["error"], "cancelled");
+    assert_eq!(logs[0]["fields"]["replies_picked"], 3);
+    assert_eq!(logs[0]["fields"]["batches"], 1);
+}
+
+fn quote_logs(h: &Honkd) -> Vec<Value> {
+    h.stderr_text()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| {
+            entry.get("target").and_then(Value::as_str) == Some("honkd::quote")
+                && entry.pointer("/fields/message").and_then(Value::as_str) == Some("_honk/quote")
+        })
+        .collect()
+}
+
+async fn wait_quote_logs(h: &Honkd, min: usize) -> Vec<Value> {
+    wait_until("quote log lines", || quote_logs(h).len() >= min).await;
+    quote_logs(h)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quote_emits_structured_info_and_warn_logs_without_raw_text() {
+    let fake = FakeGoose::start().await;
+    let h = honkd(&fake, &[]).await;
+
+    // Session with 5 replies after Jonathan's prompt, spaced 5 minutes apart.
+    let sid = "20261130_log";
+    let dir = h.state_dir.path().join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let chunk = |kind: &str, id: &str, text: &str, created: i64| {
+        json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid,
+            "update": { "sessionUpdate": kind, "messageId": id,
+                "content": { "type": "text", "text": text },
+                "_meta": { "goose": { "created": created } } } } })
+    };
+    let mut frames = vec![chunk("user_message_chunk", "u1", "status?", 1_795_120_000)];
+    for i in 0..5i64 {
+        let ts = 1_795_120_300 + i * 300;
+        let body = format!(
+            "SECRET_QUOTED_HEAD_{i}\n\n{}\nSECRET_QUOTED_TAIL_{i}?",
+            format!("filler line {i} with plenty of words\n").repeat(40)
+        );
+        frames.push(chunk(
+            "user_message_chunk",
+            &format!("w{i}"),
+            "[sw wake run=r reason=mail] Woken",
+            ts,
+        ));
+        frames.push(chunk("agent_message_chunk", &format!("a{i}"), &body, ts));
+    }
+    let mut out = json!({ "epoch": 1, "resume_from": null }).to_string();
+    for (i, f) in frames.iter().enumerate() {
+        out.push('\n');
+        out.push_str(&json!({ "seq": i + 1, "id": null, "frame": f }).to_string());
+    }
+    out.push('\n');
+    std::fs::write(dir.join(format!("{sid}.jsonl")), out).unwrap();
+
+    let mut v = Viewer::connect(&h).await;
+
+    // 1. Trimmed notes-guided quote picking only last 2 of 5 replies since last prompt.
+    fake.script_prompt(vec![
+        r#"{"keep":[{"reply":1,"tag":"fyi","passages":[{"lines":[[1,1]]}]},{"reply":2,"tag":"ask","passages":[{"lines":[[44,44]],"prefill":"yes, proceed","notes":[1]}]}]}"#.into(),
+    ]);
+    let req = json!({
+        "sessionId": sid,
+        "pick": { "kind": "last", "n": 2 },
+        "tag": "honk",
+        "quoteId": "qlog1",
+        "notes": "SECRET_NOTE_MATCHED\nSECRET_NOTE_UNMATCHED"
+    });
+    let res = v.call("_honk/quote", req.clone()).await;
+    assert!(res.get("result").is_some(), "{res}");
+
+    // 2. Same request hits cache.
+    let res_cached = v.call("_honk/quote", req).await;
+    assert!(res_cached.get("result").is_some(), "{res_cached}");
+
+    // 3. Trim failure (non-JSON answer) -> INFO with warnings field.
+    fake.script_prompt(vec!["not valid json".into()]);
+    let res_warn = v
+        .call(
+            "_honk/quote",
+            json!({
+                "sessionId": sid,
+                "pick": { "kind": "last", "n": 1 },
+                "quoteId": "qlog_warn",
+                "notes": "SECRET_NOTE_ON_FAIL"
+            }),
+        )
+        .await;
+    assert!(
+        !res_warn["result"]["warnings"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{res_warn}"
+    );
+
+    // 4. Unknown session -> WARN with error_code -32602.
+    let res_err = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": "20990101_missing", "pick": { "kind": "since" }, "quoteId": "qlog_err" }),
+        )
+        .await;
+    assert_eq!(res_err["error"]["code"], -32602, "{res_err}");
+
+    // 5. Invalid params -> WARN with error_code -32602.
+    let res_bad = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "bogus" }, "quoteId": "qlog_bad" }),
+        )
+        .await;
+    assert_eq!(res_bad["error"]["code"], -32602, "{res_bad}");
+
+    let logs = wait_quote_logs(&h, 5).await;
+    assert_eq!(logs.len(), 5, "expected 5 quote log lines: {logs:#?}");
+
+    // Line 1: trimmed + notes, 2 of 5 picked -> 3 skipped since last prompt, 300s span.
+    assert_eq!(logs[0]["level"], "INFO");
+    let f0 = &logs[0]["fields"];
+    assert_eq!(f0["sessionId"], sid);
+    assert_eq!(f0["pick_kind"], "last");
+    assert_eq!(f0["pick_n"], 2);
+    assert_eq!(f0["full"], false);
+    assert_eq!(f0["tag"], "honk");
+    assert_eq!(f0["quoteId"], "qlog1");
+    assert_eq!(f0["replies_picked"], 2);
+    assert_eq!(f0["replies_kept"], 2);
+    assert_eq!(f0["span_secs"], 300);
+    assert!(f0["span_start"].as_str().unwrap().ends_with('Z'));
+    assert!(f0["span_end"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(f0["skipped_since_last_prompt"], 3);
+    assert_eq!(f0["batches"], 1);
+    assert_eq!(f0["model"], "claude-opus-5-5");
+    assert!(f0["elapsed_ms"].is_u64());
+    assert_eq!(f0["lines_kept"], 2);
+    assert_eq!(f0["lines_total"], 84);
+    assert_eq!(f0["passages"], 2);
+    assert_eq!(f0["notes"], 2);
+    assert_eq!(f0["prefilled"], 1);
+    assert_eq!(f0["unmatched"], 1);
+    assert_eq!(f0["cached"], false);
+    assert!(f0.get("warnings").is_none());
+    assert!(f0.get("error").is_none());
+
+    // Line 2: cache hit.
+    assert_eq!(logs[1]["level"], "INFO");
+    assert_eq!(logs[1]["fields"]["cached"], true);
+    assert_eq!(logs[1]["fields"]["batches"], 1);
+    assert_eq!(logs[1]["fields"]["prefilled"], 1);
+    assert_eq!(logs[1]["fields"]["unmatched"], 1);
+
+    // Line 3: trim failure fallback -> INFO with warnings populated.
+    assert_eq!(logs[2]["level"], "INFO");
+    let f2 = &logs[2]["fields"];
+    assert_eq!(f2["quoteId"], "qlog_warn");
+    assert_eq!(f2["skipped_since_last_prompt"], 4);
+    assert_eq!(f2["lines_kept"], 42);
+    assert_eq!(f2["lines_total"], 42);
+    assert_eq!(f2["notes"], 1);
+    assert_eq!(f2["prefilled"], 0);
+    assert_eq!(f2["unmatched"], 1);
+    assert!(
+        f2["warnings"]
+            .as_str()
+            .unwrap()
+            .contains("trim failed (the answer was not JSON)"),
+        "{f2}"
+    );
+
+    // Line 4: unknown session -> WARN.
+    assert_eq!(logs[3]["level"], "WARN");
+    let f3 = &logs[3]["fields"];
+    assert_eq!(f3["sessionId"], "20990101_missing");
+    assert_eq!(f3["quoteId"], "qlog_err");
+    assert_eq!(f3["error_code"], -32602);
+    assert!(f3["error"].as_str().unwrap().contains("unknown session"));
+
+    // Line 5: invalid params -> WARN.
+    assert_eq!(logs[4]["level"], "WARN");
+    let f4 = &logs[4]["fields"];
+    assert_eq!(f4["sessionId"], sid);
+    assert_eq!(f4["quoteId"], "qlog_bad");
+    assert_eq!(f4["error_code"], -32602);
+    assert!(
+        f4["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid _honk/quote params")
+    );
+
+    // Raw notes text and quoted text must NEVER appear in logs.
+    let stderr = h.stderr_text();
+    for secret in [
+        "SECRET_NOTE_MATCHED",
+        "SECRET_NOTE_UNMATCHED",
+        "SECRET_NOTE_ON_FAIL",
+        "SECRET_QUOTED_HEAD_",
+        "SECRET_QUOTED_TAIL_",
+    ] {
+        assert!(
+            !stderr.contains(secret),
+            "log leaked sensitive text {secret}:\n{stderr}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

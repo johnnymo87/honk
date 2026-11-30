@@ -1377,12 +1377,11 @@ pub async fn viewer_loop(socket: WebSocket, hub: Arc<Hub>) {
                     ) {
                         Ok(r) => r,
                         Err(e) => {
-                            let err_resp = crate::rpc::error(
-                                id,
-                                -32602,
-                                format!("invalid _honk/quote params: {e}"),
-                                None,
-                            );
+                            let sid = params.get("sessionId").and_then(Value::as_str);
+                            let quote_id = params.get("quoteId").and_then(Value::as_str);
+                            let msg = format!("invalid _honk/quote params: {e}");
+                            crate::quote::log_invalid_params(sid, quote_id, &msg);
+                            let err_resp = crate::rpc::error(id, -32602, msg, None);
                             if !viewer
                                 .tx
                                 .send_frame(Message::Text(err_resp.to_string().into()))

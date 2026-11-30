@@ -581,6 +581,10 @@ pub fn parse(answer: &str, replies: &[&Reply], note_count: usize) -> Result<Vec<
     Ok(kept)
 }
 
+pub(crate) fn non_blank_lines(text: &str) -> usize {
+    text.lines().filter(|l| !l.trim().is_empty()).count()
+}
+
 fn non_blank(lines: &[&str]) -> usize {
     lines.iter().filter(|l| !l.trim().is_empty()).count()
 }
@@ -844,6 +848,7 @@ mod tests {
             text: text.to_string(),
             in_progress: false,
             your_prompt: None,
+            created: None,
         }
     }
 
