@@ -74,7 +74,11 @@ impl Rendered {
     /// Renders `state` off-screen at `width` columns.
     pub fn new(state: &mut EditorState, width: u16) -> Self {
         let width = width.max(1);
+        clamp_cursor(state);
         let content_rows = visual_rows(state, width as usize);
+        if content_rows < MAX_RENDER_ROWS {
+            state.set_viewport_offset(0, 0);
+        }
         // +1 leaves room for a cursor placed after an exactly full last row.
         let height = (content_rows + 1).min(MAX_RENDER_ROWS) as u16;
         let area = Rect::new(0, 0, width, height);
@@ -156,6 +160,40 @@ pub fn paste(state: &mut EditorState, handler: &edtui::EditorEventHandler, text:
         }
     } else {
         handler.on_paste_event(text, state);
+        clamp_cursor(state);
+    }
+}
+
+/// Workaround for an upstream edtui 0.11 bug (`preiter93/edtui`, unfixed as of 0.11.9;
+/// no upstream issue filed yet): `delete_selection` sets `state.cursor = selection.start()`
+/// and clamps the column *before* calling `selection.extract_from(&mut state.lines)`, and
+/// never clamps `cursor.row` afterwards. When a visual-line selection covering the trailing
+/// lines is deleted (`VGd`) or changed (`VGc`), `cursor.row == lines.len()` is left out of
+/// bounds. `EditorView::render` then misses `row_index == cursor.row` and falls back to
+/// `Position::new(0, cursor.row)` — placing the cursor at the *logical* row index as a
+/// *visual* screen row, jumping up into wrapped text; subsequent `o` presses push blank
+/// lines while keeping `cursor.row == lines.len()` until a character is typed.
+pub fn clamp_cursor(state: &mut EditorState) {
+    if state.lines.is_empty() {
+        state.cursor = edtui::Index2::new(0, 0);
+        return;
+    }
+    if state.cursor.row >= state.lines.len() {
+        if state.mode == EditorMode::Insert && state.cursor.row == state.lines.len() {
+            // Visual-line change (`VGc`) deletes trailing lines and enters insert mode
+            // expecting to type on a new line at the end.
+            state.lines.push(Vec::new());
+            state.cursor.col = 0;
+        } else {
+            state.cursor.row = state.lines.len() - 1;
+            let len = state.lines.len_col(state.cursor.row).unwrap_or(0);
+            let max_col = if state.mode == EditorMode::Normal {
+                len.saturating_sub(1)
+            } else {
+                len
+            };
+            state.cursor.col = state.cursor.col.min(max_col);
+        }
     }
 }
 
@@ -215,5 +253,45 @@ mod tests {
         assert_eq!(r.cursor, Position::new(0, 1));
         assert_eq!(r.rows, 2);
         assert_eq!(r.height(), 2);
+    }
+
+    #[test]
+    fn clamp_cursor_handles_empty_normal_and_insert_oob() {
+        // Empty buffer resets to (0, 0).
+        let mut empty = EditorState::new(edtui::Lines::from(""));
+        empty.cursor = edtui::Index2::new(3, 5);
+        clamp_cursor(&mut empty);
+        assert_eq!(empty.cursor, edtui::Index2::new(0, 0));
+
+        // Normal mode OOB row clamps to last row and clamps column.
+        let mut normal = EditorState::new(edtui::Lines::from("ab\ncd"));
+        normal.mode = EditorMode::Normal;
+        normal.cursor = edtui::Index2::new(2, 9);
+        clamp_cursor(&mut normal);
+        assert_eq!(normal.cursor, edtui::Index2::new(1, 1));
+        assert_eq!(normal.lines.len(), 2);
+
+        // Insert mode at `row == lines.len()` (e.g. `VGc`) materializes the new line.
+        let mut insert = EditorState::new(edtui::Lines::from("ab\ncd"));
+        insert.mode = EditorMode::Insert;
+        insert.cursor = edtui::Index2::new(2, 4);
+        clamp_cursor(&mut insert);
+        assert_eq!(insert.lines.len(), 3);
+        assert_eq!(insert.cursor, edtui::Index2::new(2, 0));
+    }
+
+    #[test]
+    fn rendered_resets_stale_edtui_viewport_offset() {
+        let mut state = EditorState::new(edtui::Lines::from("one\ntwo\nthree"));
+        state.mode = EditorMode::Normal;
+        state.cursor = edtui::Index2::new(2, 0);
+        state.set_viewport_offset(0, 2);
+        let r = Rendered::new(&mut state, 10);
+        assert_eq!(state.viewport_offset(), (0, 0));
+        assert_eq!(r.cursor, Position::new(0, 2));
+        let row = |y: u16| (0..10).map(|x| r.buf[(x, y)].symbol()).collect::<String>();
+        assert_eq!(row(0).trim_end(), "one");
+        assert_eq!(row(1).trim_end(), "two");
+        assert_eq!(row(2).trim_end(), "three");
     }
 }
