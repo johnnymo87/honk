@@ -631,6 +631,7 @@ impl App {
             }
             Action::Edtui(key) => {
                 self.event_handler.on_key_event(key, &mut self.composer);
+                composer::clamp_cursor(&mut self.composer);
                 if !composer_empty && self.is_composer_empty() {
                     self.composer_maximized = false;
                 }
@@ -3397,5 +3398,169 @@ mod tests {
 
         app.execute_app_command("redo");
         assert_eq!(cmd_rx.try_recv().unwrap(), UiCommand::Line("/redo".into()));
+    }
+
+    #[test]
+    fn test_visual_line_delete_tail_keeps_cursor_at_bottom_and_typing_appends() {
+        let (cmd_tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_vgd", cmd_tx);
+
+        // 10 logical lines; each is 70 chars -> 2 visual rows at content width 40 (terminal 44).
+        let quote = (0..10)
+            .map(|i| format!("> line {i}: {}", "x".repeat(60)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.set_composer_text(&quote);
+        app.composer.cursor = edtui::Index2::new(0, 0);
+        app.composer.mode = EditorMode::Normal;
+        app.composer_scroll = 0;
+        app.composer_maximized = true;
+
+        // Render initial maximized state.
+        let _ = render_rows(&mut app, 44, 24);
+
+        // Move to logical line 5, Visual-Line select to end (V G), delete (d).
+        for _ in 0..5 {
+            app.handle_key(key(KeyCode::Char('j')));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT));
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        let _ = render_rows(&mut app, 44, 24);
+        app.handle_key(key(KeyCode::Char('d')));
+
+        // 5 logical lines remain (0..=4), occupying 10 visual rows (0..=9).
+        assert_eq!(app.composer.lines.len(), 5);
+        assert_eq!(
+            app.composer.cursor.row, 4,
+            "cursor should clamp to the last remaining logical line, not stay out of bounds"
+        );
+
+        let (rows, cursor) = render_rows(&mut app, 44, 24);
+        let (top, comp) = composer_rows(&rows, "NORMAL");
+        // Line 4 starts at visual row 8 (4 lines * 2 visual rows each), NOT logical row 5.
+        assert_eq!(
+            cursor,
+            Position::new(2, (top + 8) as u16),
+            "cursor should sit on the start of line 4 (visual row 8), got {cursor:?} (top={top}): {comp:#?}"
+        );
+
+        // Open a line below (`o`) and type: cursor moves to visual row 10 (below line 4's
+        // wrapped continuation at visual row 9) and text appears right there.
+        app.handle_key(key(KeyCode::Char('o')));
+        let (rows, cursor) = render_rows(&mut app, 44, 24);
+        let (top, comp) = composer_rows(&rows, "INSERT");
+        assert_eq!(
+            cursor,
+            Position::new(2, (top + 10) as u16),
+            "after `o`, cursor should sit below all wrapped text (visual row 10): {comp:#?}"
+        );
+
+        type_str(&mut app, "tail");
+        let (rows, cursor) = render_rows(&mut app, 44, 24);
+        let (top, comp) = composer_rows(&rows, "INSERT");
+        assert_eq!(
+            comp[10].trim(),
+            "tail",
+            "typed text at visual row 10: {comp:#?}"
+        );
+        assert_eq!(cursor, Position::new(6, (top + 10) as u16));
+        assert!(app.get_composer_text().ends_with("\ntail"));
+        assert!(!app.get_composer_text().ends_with("\n\ntail"));
+    }
+
+    #[test]
+    fn test_visual_line_change_tail_keeps_cursor_at_bottom() {
+        let (cmd_tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_vgc", cmd_tx);
+
+        let quote = (0..10)
+            .map(|i| format!("> line {i}: {}", "x".repeat(60)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.set_composer_text(&quote);
+        app.composer.cursor = edtui::Index2::new(0, 0);
+        app.composer.mode = EditorMode::Normal;
+        app.composer_scroll = 0;
+        app.composer_maximized = true;
+        let _ = render_rows(&mut app, 44, 24);
+
+        for _ in 0..5 {
+            app.handle_key(key(KeyCode::Char('j')));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT));
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        app.handle_key(key(KeyCode::Char('c')));
+
+        assert_eq!(app.composer.mode, EditorMode::Insert);
+        let (rows, cursor) = render_rows(&mut app, 44, 24);
+        let (top, comp) = composer_rows(&rows, "INSERT");
+        // Replacement line sits below the 10 visual rows of lines 0..=4.
+        assert_eq!(
+            cursor,
+            Position::new(2, (top + 10) as u16),
+            "after `VGc`, cursor should sit on the replacement line at visual row 10: {comp:#?}"
+        );
+
+        type_str(&mut app, "replacement");
+        let (rows, cursor) = render_rows(&mut app, 44, 24);
+        let (top, comp) = composer_rows(&rows, "INSERT");
+        assert_eq!(comp[10].trim(), "replacement", "{comp:#?}");
+        assert_eq!(cursor, Position::new(2 + 11, (top + 10) as u16));
+        assert!(app.get_composer_text().ends_with("\nreplacement"));
+    }
+
+    #[test]
+    fn test_delete_tail_then_unmaximize_keeps_cursor_and_viewport_at_bottom() {
+        let (cmd_tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_vgd_unmax", cmd_tx);
+
+        // 12 logical lines, each 2 visual rows at content width 40 (terminal 44).
+        let quote = (0..12)
+            .map(|i| format!("> line {i:02}: {}", "x".repeat(59)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.set_composer_text(&quote);
+        app.composer.cursor = edtui::Index2::new(0, 0);
+        app.composer.mode = EditorMode::Normal;
+        app.composer_scroll = 0;
+        app.composer_maximized = true;
+        let _ = render_rows(&mut app, 44, 24);
+
+        // Keep lines 0..=5 (12 visual rows), delete lines 6..=11.
+        for _ in 0..6 {
+            app.handle_key(key(KeyCode::Char('j')));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT));
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        app.handle_key(key(KeyCode::Char('d')));
+        let _ = render_rows(&mut app, 44, 24);
+
+        // Unmaximize (`zm`): composer shrinks from 20 rows to MAX_HEIGHT (8 rows).
+        app.handle_key(key(KeyCode::Char('z')));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert!(!app.composer_maximized);
+
+        let (rows, cursor) = render_rows(&mut app, 44, 24);
+        let (top, comp) = composer_rows(&rows, "NORMAL");
+        assert_eq!(comp.len(), composer::MAX_HEIGHT as usize);
+        // Line 5 (visual rows 10..=11) must be visible in the 8-row viewport, with cursor on
+        // line 5's first visual row (not jumped up to logical row 6).
+        let line5_idx = comp
+            .iter()
+            .position(|r| r.contains("> line 05:"))
+            .unwrap_or_else(|| panic!("line 05 not visible in unmaximized viewport: {comp:#?}"));
+        assert_eq!(
+            cursor,
+            Position::new(2, (top + line5_idx) as u16),
+            "cursor should be on line 05 in unmaximized viewport: {comp:#?}"
+        );
+
+        // Open a line below and type: must appear at the bottom row of the 8-row composer.
+        app.handle_key(key(KeyCode::Char('o')));
+        type_str(&mut app, "more");
+        let (rows, cursor) = render_rows(&mut app, 44, 24);
+        let (top, comp) = composer_rows(&rows, "INSERT");
+        assert_eq!(comp[7].trim(), "more", "{comp:#?}");
+        assert_eq!(cursor, Position::new(6, (top + 7) as u16));
     }
 }
