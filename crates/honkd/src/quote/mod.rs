@@ -139,6 +139,17 @@ fn empty(why: Empty, notice: String, unmatched_notes: Vec<String>) -> Step {
     })
 }
 
+/// Telemetry from picking replies for `_honk/quote` structured logging (never sent on the wire).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PickStats {
+    pub replies_picked: usize,
+    pub first_created: Option<i64>,
+    pub last_created: Option<i64>,
+    pub skipped_since_last_prompt: Option<usize>,
+    pub lines_total: usize,
+    pub notes_count: usize,
+}
+
 /// Picks the replies (with honk chat's fallbacks) and decides whether the model is needed.
 /// `running`: a run is active, so the last turn may still be streaming.
 pub fn prepare(
@@ -150,7 +161,22 @@ pub fn prepare(
     batch_bytes: usize,
     fmt_time: impl Fn(i64) -> Option<String>,
 ) -> Step {
+    prepare_with_stats(blocks, asked, full, notes, running, batch_bytes, fmt_time).0
+}
+
+/// Like [`prepare`], also returning [`PickStats`] for structured logging.
+pub fn prepare_with_stats(
+    blocks: &[turns::Block],
+    asked: Pick,
+    full: bool,
+    notes: Option<&str>,
+    running: bool,
+    batch_bytes: usize,
+    fmt_time: impl Fn(i64) -> Option<String>,
+) -> (Step, PickStats) {
     let notes = notes.map(trim::split_notes).unwrap_or_default();
+    let notes_count = notes.len();
+    let since_count = pick::count_since_last_prompt(blocks);
     let build = |p| pick::build(blocks, p, running, &fmt_time);
     let (result, used, note) = match build(asked) {
         Err(pick::Empty::OnePrompt) => (
@@ -175,16 +201,52 @@ pub fn prepare(
         Ok(q) => q,
         Err(pick::Empty::NothingSince) => {
             let yet = if running { " yet" } else { "" };
-            return empty(
-                Empty::NothingSince,
-                format!(
-                    "no replies {}{yet}; /quote N quotes the last N replies",
-                    used.describe()
+            let stats = PickStats {
+                skipped_since_last_prompt: since_count,
+                notes_count,
+                ..Default::default()
+            };
+            return (
+                empty(
+                    Empty::NothingSince,
+                    format!(
+                        "no replies {}{yet}; /quote N quotes the last N replies",
+                        used.describe()
+                    ),
+                    notes,
                 ),
-                notes,
+                stats,
             );
         }
-        Err(_) => return empty(Empty::NoReplies, "no replies to quote".into(), notes),
+        Err(_) => {
+            let stats = PickStats {
+                skipped_since_last_prompt: since_count,
+                notes_count,
+                ..Default::default()
+            };
+            return (
+                empty(Empty::NoReplies, "no replies to quote".into(), notes),
+                stats,
+            );
+        }
+    };
+    let mut first_created: Option<i64> = None;
+    let mut last_created: Option<i64> = None;
+    for c in q.replies.iter().filter_map(|r| r.created) {
+        first_created = Some(first_created.map_or(c, |m| m.min(c)));
+        last_created = Some(last_created.map_or(c, |m| m.max(c)));
+    }
+    let stats = PickStats {
+        replies_picked: q.count,
+        first_created,
+        last_created,
+        skipped_since_last_prompt: since_count.map(|s| s.saturating_sub(q.count)),
+        lines_total: q
+            .replies
+            .iter()
+            .map(|r| trim::non_blank_lines(&r.text))
+            .sum(),
+        notes_count,
     };
     let note = note.or_else(|| match used {
         Pick::Last { n } if q.count < n => Some(format!("only {} replies to quote", q.count)),
@@ -201,7 +263,10 @@ pub fn prepare(
         })
     };
     if full {
-        return done(format!("{note}quoted {what}, untrimmed"), notes);
+        return (
+            done(format!("{note}quoted {what}, untrimmed"), notes),
+            stats,
+        );
     }
     if notes.is_empty() && q.text.len() <= trim::MIN_BYTES {
         let mut msg = format!("{note}quoted {what} in full: too short for trimming to help");
@@ -211,29 +276,35 @@ pub fn prepare(
                  /quote prev counts from your previous prompt",
             );
         }
-        return done(msg, notes);
+        return (done(msg, notes), stats);
     }
     let sent = trim::sendable(&q.replies);
     if sent.is_empty() {
-        return done(
-            format!("{note}quoted {what}: still being written, untrimmed"),
-            notes,
+        return (
+            done(
+                format!("{note}quoted {what}: still being written, untrimmed"),
+                notes,
+            ),
+            stats,
         );
     }
     let batches = trim::batches(&sent, batch_bytes);
     let prompts = trim::batch_prompts(&sent, q.your_prompt.as_deref(), &batches, &notes);
     let key = hash_of(&prompts.join("\u{0}"));
     drop(sent);
-    Step::Trim(Pending {
-        quoted: q,
-        pick: used,
-        note,
-        what,
-        notes,
-        batches,
-        prompts,
-        key,
-    })
+    (
+        Step::Trim(Pending {
+            quoted: q,
+            pick: used,
+            note,
+            what,
+            notes,
+            batches,
+            prompts,
+            key,
+        }),
+        stats,
+    )
 }
 
 /// Whether every call answered with a usable selection (only then is the answer cached).
@@ -342,13 +413,192 @@ fn valid_sid(sid: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn pick_kind_and_n(pick: Pick) -> (&'static str, Option<usize>) {
+    match pick {
+        Pick::Since => ("since", None),
+        Pick::Prev => ("prev", None),
+        Pick::Last { n } => ("last", Some(n)),
+    }
+}
+
+fn empty_str(e: Empty) -> &'static str {
+    match e {
+        Empty::NoReplies => "no_replies",
+        Empty::NeverSpoke => "never_spoke",
+        Empty::NothingSince => "nothing_since",
+        Empty::OnePrompt => "one_prompt",
+        Empty::NothingKept => "nothing_kept",
+    }
+}
+
+fn reply_non_blank_lines(reply: &QuoteReply) -> usize {
+    reply
+        .replies
+        .iter()
+        .flat_map(|r| r.passages.iter())
+        .flat_map(|p| p.iter())
+        .filter(|l| !l.trim().is_empty())
+        .count()
+}
+
+struct QuoteLog {
+    session_id: String,
+    pick_kind: &'static str,
+    pick_n: Option<usize>,
+    full: bool,
+    tag: Option<String>,
+    quote_id: Option<String>,
+    stats: PickStats,
+    batches: usize,
+    cached: bool,
+    started: std::time::Instant,
+}
+
+impl QuoteLog {
+    fn span(&self) -> (Option<String>, Option<String>, Option<i64>) {
+        let start = self.stats.first_created.and_then(pick::utc_time);
+        let end = self.stats.last_created.and_then(pick::utc_time);
+        let secs = match (self.stats.first_created, self.stats.last_created) {
+            (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+            _ => None,
+        };
+        (start, end, secs)
+    }
+
+    fn emit_ok(&self, reply: &QuoteReply) {
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        let (span_start, span_end, span_secs) = self.span();
+        let replies_kept = reply.replies.len();
+        let lines_kept = reply_non_blank_lines(reply);
+        let passages: usize = reply.replies.iter().map(|r| r.passages.len()).sum();
+        let prefilled: usize = reply
+            .replies
+            .iter()
+            .flat_map(|r| r.prefills.iter())
+            .filter(|p| p.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            .count();
+        let unmatched = reply.unmatched_notes.len();
+        let empty = reply.empty.map(empty_str);
+        let warnings = (!reply.warnings.is_empty()).then(|| {
+            let redactor = honk_upstream::Redactor::from_env();
+            crate::turn::capped(redactor.redact_string(&reply.warnings.join("; ")))
+        });
+        tracing::info!(
+            sessionId = %self.session_id,
+            pick_kind = self.pick_kind,
+            pick_n = self.pick_n,
+            full = self.full,
+            tag = self.tag.as_deref(),
+            quoteId = self.quote_id.as_deref(),
+            replies_picked = self.stats.replies_picked,
+            replies_kept = replies_kept,
+            span_start = span_start.as_deref(),
+            span_end = span_end.as_deref(),
+            span_secs = span_secs,
+            skipped_since_last_prompt = self.stats.skipped_since_last_prompt,
+            batches = self.batches,
+            model = reply.model.as_deref(),
+            elapsed_ms = elapsed_ms,
+            lines_kept = lines_kept,
+            lines_total = self.stats.lines_total,
+            passages = passages,
+            notes = self.stats.notes_count,
+            prefilled = prefilled,
+            unmatched = unmatched,
+            cached = self.cached,
+            empty = empty,
+            warnings = warnings.as_deref(),
+            "_honk/quote"
+        );
+    }
+
+    fn emit_err(&self, err: &QuoteError) {
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        let (span_start, span_end, span_secs) = self.span();
+        let redactor = honk_upstream::Redactor::from_env();
+        let error_msg = crate::turn::capped(redactor.redact_string(&err.message()));
+        tracing::warn!(
+            sessionId = %self.session_id,
+            pick_kind = self.pick_kind,
+            pick_n = self.pick_n,
+            full = self.full,
+            tag = self.tag.as_deref(),
+            quoteId = self.quote_id.as_deref(),
+            replies_picked = self.stats.replies_picked,
+            replies_kept = 0usize,
+            span_start = span_start.as_deref(),
+            span_end = span_end.as_deref(),
+            span_secs = span_secs,
+            skipped_since_last_prompt = self.stats.skipped_since_last_prompt,
+            batches = self.batches,
+            elapsed_ms = elapsed_ms,
+            lines_kept = 0usize,
+            lines_total = self.stats.lines_total,
+            passages = 0usize,
+            notes = self.stats.notes_count,
+            prefilled = 0usize,
+            unmatched = 0usize,
+            cached = self.cached,
+            error_code = err.code(),
+            error = %error_msg,
+            "_honk/quote"
+        );
+    }
+}
+
+/// Logs an invalid-params `_honk/quote` rejection from the RPC layer at WARN.
+/// Never logs raw `params` or `notes`.
+pub fn log_invalid_params(session_id: Option<&str>, quote_id: Option<&str>, err: &str) {
+    let redactor = honk_upstream::Redactor::from_env();
+    let error_msg = crate::turn::capped(redactor.redact_string(err));
+    tracing::warn!(
+        sessionId = session_id,
+        quoteId = quote_id,
+        error_code = -32602i64,
+        error = %error_msg,
+        "_honk/quote"
+    );
+}
+
 impl Hub {
     /// `_honk/quote`. `cancel` firing, or its sender being dropped (the viewer went away),
     /// cancels every model call; each still cleans up its throwaway session.
     pub async fn quote(
         &self,
         req: QuoteReq,
+        cancel: oneshot::Receiver<()>,
+    ) -> Result<QuoteReply, QuoteError> {
+        let (pick_kind, pick_n) = pick_kind_and_n(req.pick);
+        let mut log = QuoteLog {
+            session_id: req.session_id.clone(),
+            pick_kind,
+            pick_n,
+            full: req.full,
+            tag: req
+                .tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            quote_id: req.quote_id.clone(),
+            stats: PickStats::default(),
+            batches: 0,
+            cached: false,
+            started: std::time::Instant::now(),
+        };
+        let result = self.quote_inner(req, cancel, &mut log).await;
+        match &result {
+            Ok(reply) => log.emit_ok(reply),
+            Err(err) => log.emit_err(err),
+        }
+        result
+    }
+
+    async fn quote_inner(
+        &self,
+        req: QuoteReq,
         mut cancel: oneshot::Receiver<()>,
+        log: &mut QuoteLog,
     ) -> Result<QuoteReply, QuoteError> {
         let sid = req.session_id.clone();
         if !valid_sid(&sid) {
@@ -392,7 +642,7 @@ impl Hub {
             }
         };
         let running = running_before || self.is_session_running(&sid);
-        let step = prepare(
+        let (step, stats) = prepare_with_stats(
             &blocks,
             req.pick,
             req.full,
@@ -402,25 +652,30 @@ impl Hub {
             pick::local_time,
         );
         drop(blocks);
+        log.stats = stats;
         let p = match step {
             Step::Done(reply) => return Ok(reply),
             Step::Trim(p) => p,
         };
+        log.batches = p.batches.len();
+        let tag = match &log.tag {
+            Some(t) => Some(t.clone()),
+            None => {
+                let st = self.state.lock().await;
+                let resolved = st
+                    .sessions
+                    .get(&sid)
+                    .and_then(|h| coordinator_program(&h.cwd));
+                log.tag = resolved.clone();
+                resolved
+            }
+        };
         let cached = self.quote_cache.lock().ok().and_then(|mut c| c.get(p.key));
         if let Some(answers) = cached.filter(|a| a.len() == p.batches.len()) {
+            log.cached = true;
             let answers: Vec<_> = answers.into_iter().map(Ok).collect();
             return Ok(finish(&p, &answers, true));
         }
-
-        let tag = match &req.tag {
-            Some(t) if !t.trim().is_empty() => Some(t.trim().to_string()),
-            _ => {
-                let st = self.state.lock().await;
-                st.sessions
-                    .get(&sid)
-                    .and_then(|h| coordinator_program(&h.cwd))
-            }
-        };
         let system = if p.notes.is_empty() {
             trim::SYSTEM
         } else {
@@ -812,5 +1067,50 @@ mod tests {
         assert!(!valid_sid("../state"));
         assert!(!valid_sid(""));
         assert!(!valid_sid("a/b"));
+    }
+
+    #[test]
+    fn prepare_with_stats_reports_span_lines_and_skipped_since_last_prompt() {
+        let mut blocks = vec![user("old"), ast("old reply", 100), user("latest")];
+        for i in 0..11 {
+            blocks.push(user("[sw wake run=r reason=mail] mail"));
+            blocks.push(ast(&format!("r{i} line 1\n\nr{i} line 2"), 1000 + i * 60));
+        }
+        // /quote 3 with 9 notes when 11 replies exist since the user's last prompt.
+        let notes = (1..=9)
+            .map(|i| format!("note {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (_, stats) = prepare_with_stats(
+            &blocks,
+            Pick::Last { n: 3 },
+            false,
+            Some(&notes),
+            false,
+            100_000,
+            fmt,
+        );
+        assert_eq!(stats.replies_picked, 3);
+        assert_eq!(stats.skipped_since_last_prompt, Some(8));
+        assert_eq!(stats.first_created, Some(1000 + 8 * 60));
+        assert_eq!(stats.last_created, Some(1000 + 10 * 60));
+        assert_eq!(stats.lines_total, 6);
+        assert_eq!(stats.notes_count, 9);
+
+        // Plain /quote covers all 11 replies -> 0 skipped.
+        let (_, stats_since) =
+            prepare_with_stats(&blocks, Pick::Since, true, None, false, 100_000, fmt);
+        assert_eq!(stats_since.replies_picked, 11);
+        assert_eq!(stats_since.skipped_since_last_prompt, Some(0));
+        assert_eq!(stats_since.first_created, Some(1000));
+        assert_eq!(stats_since.last_created, Some(1000 + 10 * 60));
+
+        // Never spoke -> skipped_since_last_prompt is None.
+        let wake_only = vec![user("[sw wake run=r reason=x] x"), ast("a\nb", 500)];
+        let (_, stats_never) =
+            prepare_with_stats(&wake_only, Pick::Since, true, None, false, 100_000, fmt);
+        assert_eq!(stats_never.replies_picked, 1);
+        assert_eq!(stats_never.skipped_since_last_prompt, None);
+        assert_eq!(stats_never.lines_total, 2);
     }
 }

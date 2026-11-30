@@ -352,6 +352,17 @@ lines with `# …` between passages, blocks separated by a blank line. An unknow
 params is error -32602; `_honk/quote/cancel {quoteId}` (or closing the connection) cancels it
 with -32800, and each model call still archives its session.
 
+honkd emits one structured JSON log line (`target: "honkd::quote"`, `message: "_honk/quote"`) per
+call — `INFO` on replies (including trimmed fallbacks with `warnings`), `WARN` on RPC errors and
+cancellations — carrying `sessionId`, `pick_kind`, `pick_n`, `full`, `tag` (the requested override,
+or the resolved coordinator program when trimming; omitted when falling back to the quoted session's
+tag), `quoteId`, `replies_picked`, `replies_kept`, `span_start`/`span_end`/`span_secs` (UTC start
+time of the first/last picked reply with a `created` timestamp), `skipped_since_last_prompt`
+(replies since the user's last prompt not covered by the pick; omitted if the user has never
+prompted in the session), `batches`, `model`, `elapsed_ms`, `lines_kept`, `lines_total`,
+`passages`, `notes`, `prefilled`, `unmatched`, `cached`, and optional `empty`, `warnings`,
+`error_code`, and `error`. Raw `notes` text and quoted text are never logged.
+
 ---
 
 ## Chat channels via pigeon

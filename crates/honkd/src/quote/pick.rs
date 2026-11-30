@@ -48,6 +48,8 @@ pub struct Reply {
     pub in_progress: bool,
     /// Your prompt, when this is the reply to one (context for the trim, never quoted).
     pub your_prompt: Option<String>,
+    /// Unix seconds from goose's `_meta.goose.created` (first non-empty assistant chunk).
+    pub created: Option<i64>,
 }
 
 struct Turn {
@@ -58,15 +60,7 @@ struct Turn {
     created: Option<i64>,
 }
 
-/// Builds the quote of the turns `pick` selects, oldest first.
-/// `running`: a run is active, so the last turn's reply may still be streaming.
-/// `fmt_time` formats unix seconds for the header (injected so tests don't depend on the TZ).
-pub fn build(
-    blocks: &[Block],
-    pick: Pick,
-    running: bool,
-    fmt_time: impl Fn(i64) -> Option<String>,
-) -> Result<Quoted, Empty> {
+fn build_turns(blocks: &[Block]) -> Vec<Turn> {
     let mut turns: Vec<Turn> = Vec::new();
     for b in blocks {
         match b.kind {
@@ -98,6 +92,34 @@ pub fn build(
             }
         }
     }
+    turns
+}
+
+/// Number of eligible replies from Jonathan's last non-`/compact` prompt onward, or `None` if
+/// the transcript has no prompt of his.
+pub fn count_since_last_prompt(blocks: &[Block]) -> Option<usize> {
+    let turns = build_turns(blocks);
+    let start = turns
+        .iter()
+        .rposition(|t| t.trigger == Trigger::You && !t.is_compact)?;
+    Some(
+        turns[start..]
+            .iter()
+            .filter(|t| !t.reply.is_empty() && !t.is_compact)
+            .count(),
+    )
+}
+
+/// Builds the quote of the turns `pick` selects, oldest first.
+/// `running`: a run is active, so the last turn's reply may still be streaming.
+/// `fmt_time` formats unix seconds for the header (injected so tests don't depend on the TZ).
+pub fn build(
+    blocks: &[Block],
+    pick: Pick,
+    running: bool,
+    fmt_time: impl Fn(i64) -> Option<String>,
+) -> Result<Quoted, Empty> {
+    let turns = build_turns(blocks);
     let last_idx = turns.len().checked_sub(1);
     let mut your_prompt = None;
     let (start, n, empty) = match pick {
@@ -151,6 +173,7 @@ pub fn build(
                 in_progress,
                 your_prompt: (turn.trigger == Trigger::You && !turn.is_compact)
                     .then(|| turn.prompt.clone()),
+                created: turn.created,
             }
         })
         .collect();
@@ -182,6 +205,26 @@ pub fn local_time(secs: i64) -> Option<String> {
         tm.tm_mday,
         tm.tm_hour,
         tm.tm_min
+    ))
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` in UTC (for structured logs).
+pub fn utc_time(secs: i64) -> Option<String> {
+    let t: libc::time_t = secs;
+    // SAFETY: gmtime_r writes only into `tm`, which we own.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::gmtime_r(&t, &mut tm) };
+    if r.is_null() {
+        return None;
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
     ))
 }
 
@@ -392,5 +435,37 @@ mod tests {
         assert_eq!(s.len(), "11-19 14:32".len());
         assert_eq!(&s[2..3], "-");
         assert_eq!(&s[8..9], ":");
+    }
+
+    #[test]
+    fn utc_time_formats_epoch_and_known_timestamp() {
+        assert_eq!(utc_time(0).as_deref(), Some("1970-01-01T00:00:00Z"));
+        assert_eq!(
+            utc_time(1_795_121_237).as_deref(),
+            Some("2026-11-19T20:47:17Z")
+        );
+    }
+
+    #[test]
+    fn count_since_last_prompt_matches_since_rules() {
+        assert_eq!(count_since_last_prompt(&[]), None);
+        let wake_only = vec![user("[sw wake run=r reason=x] x"), ast("a", 1)];
+        assert_eq!(count_since_last_prompt(&wake_only), None);
+        let waiting = vec![user("me"), ast("a", 1), user("again")];
+        assert_eq!(count_since_last_prompt(&waiting), Some(0));
+        let blocks = vec![
+            user("old"),
+            ast("old-r", 1),
+            user("latest"),
+            ast("r1", 2),
+            user("/compact"),
+            ast("Compaction complete", 3),
+            user("[sw wake run=r reason=x] x"),
+            ast("r2", 4),
+            user("[sw wake run=r reason=x] quiet"),
+            user("[sw wake run=r reason=x] y"),
+            ast("r3", 5),
+        ];
+        assert_eq!(count_since_last_prompt(&blocks), Some(3));
     }
 }
