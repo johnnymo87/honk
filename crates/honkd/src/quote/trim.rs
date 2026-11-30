@@ -844,6 +844,7 @@ mod tests {
 
     fn reply(header: &str, text: &str) -> Reply {
         Reply {
+            id: header.to_string(),
             header: format!("# {header}"),
             text: text.to_string(),
             in_progress: false,

@@ -21,6 +21,8 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
     pub kind: Kind,
+    /// Message id from `messageId` / `_meta.goose.messageId`.
+    pub id: String,
     pub text: String,
     /// Unix seconds from goose's `_meta.goose.created` (first chunk that carries it).
     pub created: Option<i64>,
@@ -77,15 +79,19 @@ impl Builder {
         let Some(u) = frame.pointer("/params/update") else {
             return;
         };
-        let kind = match honk_wire::block_key(u) {
-            Some(BlockKey::User(_)) => Kind::User,
-            Some(BlockKey::Text(_)) => Kind::Assistant,
+        let key = match honk_wire::block_key(u) {
+            Some(k @ (BlockKey::User(_) | BlockKey::Text(_))) => k,
             _ => return,
         };
-        let key = honk_wire::block_key(u).expect("checked");
+        let (kind, id) = match &key {
+            BlockKey::User(id) => (Kind::User, id.clone()),
+            BlockKey::Text(id) => (Kind::Assistant, id.clone()),
+            _ => unreachable!("checked"),
+        };
         let idx = *self.index.entry(key).or_insert_with(|| {
             self.blocks.push(Block {
                 kind,
+                id,
                 text: String::new(),
                 created: None,
             });
@@ -154,16 +160,19 @@ mod tests {
             vec![
                 Block {
                     kind: Kind::User,
+                    id: "u1".into(),
                     text: "hello".into(),
                     created: None
                 },
                 Block {
                     kind: Kind::Assistant,
+                    id: "a1".into(),
                     text: "one more".into(),
                     created: Some(5)
                 },
                 Block {
                     kind: Kind::Assistant,
+                    id: "a2".into(),
                     text: "two".into(),
                     created: Some(6)
                 },

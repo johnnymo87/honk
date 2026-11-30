@@ -532,6 +532,10 @@ async fn empty_and_bad_requests() {
             "at least 1",
         ),
         (
+            json!({ "sessionId": "20261124_4", "pick": { "kind": "after", "id": "  " } }),
+            "must not be empty",
+        ),
+        (
             json!({ "sessionId": "20261124_4", "pick": { "kind": "newest" } }),
             "invalid _honk/quote params",
         ),
@@ -547,4 +551,96 @@ async fn empty_and_bad_requests() {
             "{params}: {res}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_pick_returns_only_replies_after_last_reply_id() {
+    let fake = FakeGoose::start().await;
+    let h = honkd(&fake, &[]).await;
+    let sid = "20261130_1";
+    write_log(h.state_dir.path(), sid);
+    let mut v = Viewer::connect(&h).await;
+
+    // Initial quote of the last 2 replies returns lastReplyId = "a2".
+    let res = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "last", "n": 2 }, "full": true }),
+        )
+        .await;
+    assert_eq!(res["result"]["lastReplyId"], "a2", "{res}");
+
+    // Asking for `after: a2` before anything new arrives returns empty=nothing_since.
+    let empty = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "after", "id": "a2" }, "full": true }),
+        )
+        .await;
+    assert_eq!(empty["result"]["empty"], "nothing_since", "{empty}");
+    assert_eq!(
+        empty["result"]["notices"],
+        json!(["no new replies since your last quote"])
+    );
+    assert!(empty["result"].get("lastReplyId").is_none());
+
+    // Append a new wake + reply to the log on disk.
+    let log_path = h
+        .state_dir
+        .path()
+        .join("sessions")
+        .join(format!("{sid}.jsonl"));
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .unwrap();
+    use std::io::Write;
+    let wake = json!({
+        "seq": 100, "id": null,
+        "frame": {
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": { "sessionId": sid, "update": {
+                "sessionUpdate": "user_message_chunk", "messageId": "w3",
+                "content": { "type": "text", "text": "[sw wake run=r reason=ci] CI done" },
+                "_meta": { "goose": { "created": 1_795_121_500 } }
+            } }
+        }
+    });
+    let reply = json!({
+        "seq": 101, "id": null,
+        "frame": {
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": { "sessionId": sid, "update": {
+                "sessionUpdate": "agent_message_chunk", "messageId": "a3",
+                "content": { "type": "text", "text": "CI is green, ready to merge?" },
+                "_meta": { "goose": { "created": 1_795_121_510 } }
+            } }
+        }
+    });
+    writeln!(file, "{wake}").unwrap();
+    writeln!(file, "{reply}").unwrap();
+    drop(file);
+
+    // Asking for `after: a2` now returns only a3 and updates lastReplyId to "a3".
+    let more = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "after", "id": "a2" } }),
+        )
+        .await;
+    assert_eq!(more["result"]["empty"], Value::Null, "{more}");
+    assert_eq!(more["result"]["lastReplyId"], "a3", "{more}");
+    assert!(more["result"].get("skippedSinceLastPrompt").is_none());
+    let replies = more["result"]["replies"].as_array().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0]["passages"],
+        json!([["CI is green, ready to merge?"]])
+    );
+    assert!(
+        replies[0]["header"]
+            .as_str()
+            .unwrap()
+            .ends_with(" (wake: ci)")
+    );
 }
