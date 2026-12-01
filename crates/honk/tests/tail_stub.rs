@@ -412,7 +412,19 @@ async fn test_tail_reconnect_mid_turn_no_duplicates() {
         "no transcript rebuilt marker should be emitted on delta resume"
     );
     assert_eq!(export_text, "part one part two part three");
-    assert!(tail_text.ends_with("part one part two part three"));
+    assert!(
+        tail_text.contains("part one part two part three\n"),
+        "tail output missing full turn text: {tail_text}"
+    );
+    assert!(
+        tail_text.ends_with("[turn end: text]\n"),
+        "tail output should end with text turn-end marker: {tail_text}"
+    );
+    assert_eq!(
+        tail_text.matches("[turn end:").count(),
+        1,
+        "exactly one turn-end marker should be emitted: {tail_text}"
+    );
     assert_eq!(
         tail_text.matches("part one ").count(),
         1,
