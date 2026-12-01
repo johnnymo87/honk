@@ -563,6 +563,6 @@ async fn test_list_sessions_format() {
     assert!(!entry1.running);
 
     let formatted = entry1.format_line();
-    assert!(formatted.starts_with(&format!("{sid1}  held  ")));
+    assert!(formatted.starts_with(&format!("{sid1}  held (idle)  ")));
     assert!(formatted.ends_with(g.cwd().to_str().unwrap()));
 }

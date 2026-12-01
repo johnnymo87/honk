@@ -144,7 +144,8 @@ impl SessionEntry {
         })
     }
 
-    /// Formats one line per session: `{sessionId}  {held|    }{ running}  {title}  {cwd}`
+    /// Formats one line per session:
+    /// `{sessionId}  {held (running)|held (idle)|     running|    }  {title}  {cwd}`
     pub fn format_line(&self) -> String {
         format_session_line(
             &self.session_id,
@@ -163,9 +164,13 @@ pub fn format_session_line(
     title: &str,
     cwd: &str,
 ) -> String {
-    let held_str = if held { "held" } else { "    " };
-    let running_str = if running { " running" } else { "" };
-    format!("{session_id}  {held_str}{running_str}  {title}  {cwd}")
+    let state = match (held, running) {
+        (true, true) => "held (running)",
+        (true, false) => "held (idle)",
+        (false, true) => "     running",
+        (false, false) => "    ",
+    };
+    format!("{session_id}  {state}  {title}  {cwd}")
 }
 
 /// `honk list --json` output: one JSON array of [`SessionEntry::to_json`] objects.
@@ -477,11 +482,11 @@ mod tests {
     fn test_format_session_line() {
         // held and running
         let line1 = format_session_line("ses_1", true, true, "Build project", "/path/to/work");
-        assert_eq!(line1, "ses_1  held running  Build project  /path/to/work");
+        assert_eq!(line1, "ses_1  held (running)  Build project  /path/to/work");
 
         // held and not running
         let line2 = format_session_line("ses_2", true, false, "Idle session", "/path/to/work");
-        assert_eq!(line2, "ses_2  held  Idle session  /path/to/work");
+        assert_eq!(line2, "ses_2  held (idle)  Idle session  /path/to/work");
 
         // not held and running
         let line3 = format_session_line("ses_3", false, true, "Running detached", "/path/to/work");

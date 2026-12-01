@@ -646,3 +646,44 @@ async fn overlapping_busy_prompt_and_steer_race_against_stub_goose_do_not_record
         h.stderr_text()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_error_notification_and_replay_done_state() {
+    let fake = FakeGoose::start().await;
+    let h = Honkd::spawn(&fake.url(), fake.secret_file(), UNPATCHED).await;
+    let mut v = Viewer::connect(&h).await;
+    let sid = new_session(&mut v, "/tmp").await;
+
+    fake.set_prompt_result_meta(Some(turn_error_meta("network", "connection reset")));
+    prompt(&mut v, &sid, "fails").await;
+
+    // Honk-aware viewer receives _honk/turn_error notification
+    let err_frame = v
+        .wait_for(|f| {
+            f.get("method").and_then(Value::as_str) == Some(honk_wire::method::TURN_ERROR)
+        })
+        .await;
+    assert_eq!(err_frame["params"]["kind"], "network");
+    assert_eq!(err_frame["params"]["message"], "connection reset");
+    assert!(err_frame["params"]["at"].as_u64().is_some());
+
+    // A fresh viewer attaching via session/load sees running: false and lastError on _honk/replay_done
+    let mut v2 = Viewer::connect(&h).await;
+    let _load_id = v2
+        .request(
+            "session/load",
+            json!({ "sessionId": sid, "_meta": { "honk": {} } }),
+        )
+        .await;
+    let replay_done = v2
+        .wait_for(|f| {
+            f.get("method").and_then(Value::as_str) == Some(honk_wire::method::REPLAY_DONE)
+        })
+        .await;
+    assert_eq!(replay_done["params"]["running"], json!(false));
+    assert_eq!(replay_done["params"]["lastError"]["kind"], "network");
+    assert_eq!(
+        replay_done["params"]["lastError"]["message"],
+        "connection reset"
+    );
+}
