@@ -1325,14 +1325,22 @@ impl App {
 
         self.last_transcript_area = transcript_area;
 
-        // 1. Transcript pane
+        // 1. Transcript pane: render each pre-wrapped `Line` directly so its
+        // `Line::style` (such as user-message background tint) fills the full
+        // row width without needing trailing whitespace.
         let lines = self.viewport.visible_lines(
             &mut self.transcript,
             transcript_area.width,
             transcript_area.height as usize,
         );
-        let p = Paragraph::new(lines);
-        frame.render_widget(p, transcript_area);
+        for (i, line) in lines.iter().enumerate() {
+            let y = transcript_area.y + i as u16;
+            if y >= transcript_area.bottom() {
+                break;
+            }
+            let row = Rect::new(transcript_area.x, y, transcript_area.width, 1);
+            frame.render_widget(line, row);
+        }
 
         // 2. Status bar
         let status_bar = StatusBar {
@@ -4000,5 +4008,307 @@ mod tests {
         let (top, comp) = composer_rows(&rows, "INSERT");
         assert_eq!(comp[7].trim(), "more", "{comp:#?}");
         assert_eq!(cursor, Position::new(6, (top + 7) as u16));
+    }
+
+    // ---- opencode-style user message blocks (TestBackend snapshots) ----
+
+    fn user_chunk_event(id: &str, text: &str) -> UiEvent {
+        UiEvent::Transcript(json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": id,
+                    "content": { "type": "text", "text": text }
+                }
+            }
+        }))
+    }
+
+    fn assistant_chunk_event(id: &str, text: &str) -> UiEvent {
+        UiEvent::Transcript(json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": id,
+                    "content": { "type": "text", "text": text }
+                }
+            }
+        }))
+    }
+
+    #[test]
+    fn test_user_block_human_vs_assistant_snapshot() {
+        use crate::tui::transcript::{USER_BAR, USER_BAR_HUMAN, USER_BG, USER_FG};
+        use ratatui::style::Color;
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("s1", cmd_tx);
+        app.transcript.set_color(true);
+        app.handle_ui_event(user_chunk_event(
+            "u1",
+            "Find the homepage button and make it blue",
+        ));
+        app.handle_ui_event(assistant_chunk_event(
+            "a1",
+            "# Heading\n\nI'll search for the homepage button.",
+        ));
+
+        let backend = TestBackend::new(60, 14);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+
+        let area = app.last_transcript_area;
+        let buf = terminal.backend().buffer();
+
+        // Rows 0..3: user prompt card (top pad, content, bottom pad)
+        let row_text = |y: u16| -> String {
+            (area.x..area.right())
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        };
+        assert_eq!(row_text(0).trim_end(), USER_BAR);
+        assert_eq!(
+            row_text(1).trim_end(),
+            format!("{USER_BAR}  Find the homepage button and make it blue")
+        );
+        assert_eq!(row_text(2).trim_end(), USER_BAR);
+
+        // Every cell across the full transcript width of all 3 rows has USER_BG,
+        // text cells carry explicit light USER_FG, and column area.x has USER_BAR
+        // with USER_BAR_HUMAN foreground.
+        for y in 0..3 {
+            let bar_cell = &buf[(area.x, y)];
+            assert_eq!(bar_cell.symbol(), USER_BAR, "row {y} bar glyph");
+            assert_eq!(bar_cell.fg, USER_BAR_HUMAN, "row {y} bar fg");
+            assert_eq!(bar_cell.bg, USER_BG, "row {y} bar bg");
+            for x in area.x..area.right() {
+                assert_eq!(
+                    buf[(x, y)].bg,
+                    USER_BG,
+                    "row {y} col {x} should have full-width USER_BG"
+                );
+            }
+        }
+        assert_eq!(buf[(area.x + 3, 1)].fg, USER_FG, "user prompt text fg");
+
+        // Row 3: blank separator on plain background
+        assert_eq!(row_text(3).trim(), "");
+        assert_eq!(buf[(area.x, 3)].bg, Color::Reset);
+
+        // Row 4: assistant H1 heading must NOT bleed cyan/underline across blank trailing cells
+        assert!(row_text(4).contains("Heading"), "row 4: {:?}", row_text(4));
+        assert_ne!(buf[(area.x, 4)].symbol(), USER_BAR);
+        assert_eq!(
+            buf[(area.right() - 1, 4)].bg,
+            Color::Reset,
+            "assistant H1 trailing cell must stay on plain background"
+        );
+        assert!(
+            buf[(area.right() - 1, 4)].modifier.is_empty(),
+            "assistant H1 trailing cell must not carry heading modifiers"
+        );
+    }
+
+    #[test]
+    fn test_user_block_injected_prompts_use_distinct_bar_color() {
+        use crate::tui::transcript::{USER_BAR, USER_BAR_HUMAN, USER_BAR_INJECTED, USER_BG};
+
+        assert_ne!(USER_BAR_HUMAN, USER_BAR_INJECTED);
+
+        let injected_cases = [
+            (
+                "swarm",
+                "<swarm_message v=\"1\" kind=\"chat\" from=\"ses_abc\" to=\"gse_x\" msg_id=\"m1\">\nstatus update",
+            ),
+            (
+                "scheduled",
+                "<swarm_message v=\"1\" kind=\"chat\" from=\"gse_x\" to=\"gse_x\" scheduled_for=\"2026-12-01T18:00:00Z\">\ncheck deploy",
+            ),
+            ("wake", "[sw wake run=r_1 reason=activity] check workers"),
+            ("goose", "You MUST call the `final_output` tool NOW"),
+        ];
+
+        for (label, text) in injected_cases {
+            let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+            let mut app = App::new("s1", cmd_tx);
+            app.transcript.set_color(true);
+            app.handle_ui_event(user_chunk_event("u1", text));
+
+            let backend = TestBackend::new(60, 12);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+
+            let area = app.last_transcript_area;
+            let buf = terminal.backend().buffer();
+            let bar_cell = &buf[(area.x, 1)];
+            assert_eq!(bar_cell.symbol(), USER_BAR, "{label}: bar glyph");
+            assert_eq!(
+                bar_cell.fg, USER_BAR_INJECTED,
+                "{label}: expected injected bar color"
+            );
+            assert_eq!(bar_cell.bg, USER_BG, "{label}: expected tinted bg");
+            assert_eq!(
+                buf[(area.right() - 1, 1)].bg,
+                USER_BG,
+                "{label}: right edge should be tinted"
+            );
+        }
+    }
+
+    #[test]
+    fn test_user_block_structured_json_collapsed_and_expanded_snapshot() {
+        use crate::tui::transcript::{USER_BAR, USER_BAR_INJECTED, USER_BG};
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("s1", cmd_tx);
+        app.transcript.set_color(true);
+        let payload = json!({
+            "program": "honk",
+            "wake_reason": "activity"
+        });
+        app.handle_ui_event(user_chunk_event("u1", &payload.to_string()));
+
+        // Collapsed: 1 compact line with bar + tint
+        let backend = TestBackend::new(70, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let area = app.last_transcript_area;
+        let buf = terminal.backend().buffer();
+        let row0: String = (area.x..area.right())
+            .map(|x| buf[(x, 0)].symbol())
+            .collect();
+        assert!(
+            row0.starts_with(&format!("{USER_BAR}  ▸ structured input")),
+            "collapsed row: {row0:?}"
+        );
+        assert_eq!(buf[(area.x, 0)].fg, USER_BAR_INJECTED);
+        assert_eq!(buf[(area.x, 0)].bg, USER_BG);
+        assert_eq!(buf[(area.right() - 1, 0)].bg, USER_BG);
+
+        // Expanded (`zj`): padded block with bar + tint on every row
+        app.transcript.toggle_json();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..4)
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(rows[0].trim_end(), USER_BAR);
+        assert!(rows[1].contains(&format!("{USER_BAR}  program: honk")));
+        assert!(rows[2].contains(&format!("{USER_BAR}  wake_reason: activity")));
+        assert_eq!(rows[3].trim_end(), USER_BAR);
+        for y in 0..4 {
+            assert_eq!(buf[(area.x, y)].fg, USER_BAR_INJECTED);
+            assert_eq!(buf[(area.right() - 1, y)].bg, USER_BG);
+        }
+    }
+
+    #[test]
+    fn test_user_block_wraps_with_bar_and_right_margin() {
+        use crate::tui::transcript::{USER_BAR, USER_BAR_HUMAN, USER_BG};
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("s1", cmd_tx);
+        app.transcript.set_color(true);
+        app.handle_ui_event(user_chunk_event(
+            "u1",
+            "one two three four five six seven eight nine ten",
+        ));
+
+        // Terminal width 34 -> transcript area width 30 (2-col side padding each side)
+        // -> inner_width = 25, so this text wraps to 2 content rows (+2 pad rows = 4 rows).
+        let backend = TestBackend::new(34, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+
+        let area = app.last_transcript_area;
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..4)
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(rows[0].trim_end(), USER_BAR);
+        assert!(rows[1].starts_with(&format!("{USER_BAR}  ")));
+        assert!(rows[2].starts_with(&format!("{USER_BAR}  ")));
+        assert_eq!(rows[3].trim_end(), USER_BAR);
+
+        // Right margin (last 2 columns of transcript area) stays blank spaces with USER_BG
+        for y in 1..=2 {
+            assert_eq!(buf[(area.right() - 1, y)].symbol(), " ");
+            assert_eq!(buf[(area.right() - 2, y)].symbol(), " ");
+            assert_eq!(buf[(area.right() - 1, y)].bg, USER_BG);
+            assert_eq!(buf[(area.x, y)].fg, USER_BAR_HUMAN);
+        }
+    }
+
+    #[test]
+    fn test_user_block_no_color_and_no_anim_degradation() {
+        use crate::tui::transcript::USER_BAR;
+        use ratatui::style::Color;
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("s1", cmd_tx);
+        app.transcript.set_color(false);
+        app.animate = false; // HONK_NO_ANIM=1
+        app.handle_ui_event(user_chunk_event("u1", "hello without color"));
+
+        let backend = TestBackend::new(50, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+
+        let area = app.last_transcript_area;
+        let buf = terminal.backend().buffer();
+        let row1: String = (area.x..area.right())
+            .map(|x| buf[(x, 1)].symbol())
+            .collect();
+        assert_eq!(row1.trim_end(), format!("{USER_BAR}  hello without color"));
+
+        // No ANSI colors emitted on bar or background when color is disabled.
+        for y in 0..3 {
+            assert_eq!(buf[(area.x, y)].symbol(), USER_BAR);
+            assert_eq!(buf[(area.x, y)].fg, Color::Reset);
+            assert_eq!(buf[(area.x, y)].bg, Color::Reset);
+            assert_eq!(buf[(area.right() - 1, y)].bg, Color::Reset);
+        }
+    }
+
+    #[test]
+    fn test_user_block_multiline_and_narrow_widths_do_not_panic() {
+        use crate::tui::transcript::{USER_BAR, USER_BG};
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("s1", cmd_tx);
+        app.transcript.set_color(true);
+        app.handle_ui_event(user_chunk_event("u1", "line one\n\nline three"));
+
+        // Normal width: top pad + 3 content lines (including preserved blank line) + bottom pad = 5 rows
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let area = app.last_transcript_area;
+        let buf = terminal.backend().buffer();
+        for y in 0..5 {
+            assert_eq!(buf[(area.x, y)].symbol(), USER_BAR);
+            assert_eq!(buf[(area.right() - 1, y)].bg, USER_BG);
+        }
+        let row2: String = (area.x..area.right())
+            .map(|x| buf[(x, 2)].symbol())
+            .collect();
+        assert_eq!(row2.trim_end(), USER_BAR);
+
+        // Very narrow widths must not panic
+        for w in [1u16, 3, 6, 8] {
+            let backend = TestBackend::new(w, 8);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+        }
     }
 }
