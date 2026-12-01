@@ -145,6 +145,9 @@ pub struct App {
     /// True when a `/quote` succeeded in this view without honkd returning `lastReplyId`
     /// (deploy skew against an older honkd).
     last_quote_missing_id: bool,
+    /// Captures OSC 52 output in unit tests instead of leaking escape codes to stdout.
+    #[cfg(test)]
+    pub(crate) osc52_buf: Vec<u8>,
 }
 
 /// Parsed target of a `/quote` or `:quote` command before resolving `more` against
@@ -280,6 +283,8 @@ impl App {
             last_quote_id: None,
             last_quote_in_progress: false,
             last_quote_missing_id: false,
+            #[cfg(test)]
+            osc52_buf: Vec::new(),
         }
     }
 
@@ -481,6 +486,9 @@ impl App {
             Action::ToggleMaximize => {
                 self.composer_maximized = !self.composer_maximized;
             }
+            Action::CopySessionId => {
+                self.copy_session_id_to_terminal();
+            }
             Action::OpenCommand => {
                 self.command_line = Some(String::new());
             }
@@ -578,6 +586,11 @@ impl App {
                     self.reset_history_recall();
                     let mut stdout = std::io::stdout();
                     self.yank_last_assistant(&mut stdout);
+                } else if local_command(trimmed, "/id").is_some() {
+                    self.set_composer_text("");
+                    self.reset_event_handler();
+                    self.reset_history_recall();
+                    self.copy_session_id_to_terminal();
                 } else if !trimmed.is_empty() {
                     let restored_notes = if !trimmed.starts_with('/') || trimmed.starts_with("//") {
                         // You answered; a quote of what came before would arrive stale.
@@ -677,6 +690,9 @@ impl App {
             "yank" => {
                 let mut stdout = std::io::stdout();
                 self.yank_last_assistant(&mut stdout);
+            }
+            "id" => {
+                self.copy_session_id_to_terminal();
             }
             "dump" => {
                 self.pending_dump = true;
@@ -1095,21 +1111,58 @@ impl App {
         false
     }
 
-    pub fn yank_last_assistant<W: Write>(&mut self, writer: &mut W) {
-        if let Some(text) = self.transcript.last_assistant_text() {
-            use base64::Engine;
-            let encoded = base64::prelude::BASE64_STANDARD.encode(text.as_bytes());
-            if encoded.len() > 100 * 1024 {
-                self.transcript.apply_notice(Notice::warning(format!(
-                    "assistant message too large to yank via OSC 52 ({} KB > 100 KB limit)",
-                    encoded.len() / 1024
-                )));
-                return;
-            }
-            let osc = format!("\x1b]52;c;{encoded}\x07");
-            let _ = writer.write_all(osc.as_bytes());
-            let _ = writer.flush();
+    fn write_osc52<W: Write>(writer: &mut W, text: &str) -> Result<(), usize> {
+        use base64::Engine;
+        let encoded = base64::prelude::BASE64_STANDARD.encode(text.as_bytes());
+        if encoded.len() > 100 * 1024 {
+            return Err(encoded.len());
         }
+        let osc = format!("\x1b]52;c;{encoded}\x07");
+        let _ = writer.write_all(osc.as_bytes());
+        let _ = writer.flush();
+        Ok(())
+    }
+
+    pub fn yank_last_assistant<W: Write>(&mut self, writer: &mut W) {
+        if let Some(text) = self.transcript.last_assistant_text()
+            && let Err(len) = Self::write_osc52(writer, text)
+        {
+            self.transcript.apply_notice(Notice::warning(format!(
+                "assistant message too large to yank via OSC 52 ({} KB > 100 KB limit)",
+                len / 1024
+            )));
+        }
+    }
+
+    fn copy_session_id_to_terminal(&mut self) {
+        #[cfg(not(test))]
+        {
+            let mut stdout = std::io::stdout();
+            self.copy_session_id(&mut stdout);
+        }
+        #[cfg(test)]
+        {
+            let mut buf = Vec::new();
+            self.copy_session_id(&mut buf);
+            self.osc52_buf = buf;
+        }
+    }
+
+    pub fn copy_session_id<W: Write>(&mut self, writer: &mut W) {
+        if self.session_id.is_empty() {
+            self.transcript
+                .apply_notice(Notice::warning("no session id yet"));
+            return;
+        }
+        if let Err(len) = Self::write_osc52(writer, &self.session_id) {
+            self.transcript.apply_notice(Notice::warning(format!(
+                "session id too large to yank via OSC 52 ({} KB > 100 KB limit)",
+                len / 1024
+            )));
+            return;
+        }
+        self.transcript
+            .apply_notice(Notice::info(format!("copied {}", self.session_id)));
     }
 
     pub fn suspend_terminal(&self) -> anyhow::Result<()> {
@@ -3146,6 +3199,100 @@ mod tests {
         submit(&mut app);
         assert!(cmd_rx.try_recv().is_err());
         assert!(app.is_composer_empty());
+    }
+
+    #[test]
+    fn test_copy_session_id_osc52_and_notice() {
+        use base64::Engine;
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("20261201_57", cmd_tx);
+
+        let mut buf = Vec::new();
+        app.copy_session_id(&mut buf);
+        let expected_b64 = base64::prelude::BASE64_STANDARD.encode("20261201_57");
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            format!("\x1b]52;c;{expected_b64}\x07")
+        );
+        let last_block = app.transcript.blocks.last().unwrap();
+        assert_eq!(last_block.kind, BlockKind::Notice);
+        assert_eq!(last_block.text, "copied 20261201_57");
+
+        // Empty session id warns and emits nothing.
+        app.session_id.clear();
+        let mut buf_empty = Vec::new();
+        app.copy_session_id(&mut buf_empty);
+        assert!(buf_empty.is_empty());
+        let last_block = app.transcript.blocks.last().unwrap();
+        assert_eq!(last_block.kind, BlockKind::Notice);
+        assert_eq!(last_block.text, "no session id yet");
+    }
+
+    #[test]
+    fn test_slash_colon_and_zi_copy_session_id() {
+        use base64::Engine;
+
+        let (mut app, mut cmd_rx) = quote_app();
+        let expected_osc = format!(
+            "\x1b]52;c;{}\x07",
+            base64::prelude::BASE64_STANDARD.encode("ses_q")
+        );
+        app.composer.mode = EditorMode::Normal;
+
+        // `zi` in normal mode with empty composer
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(last_notice(&app), "copied ses_q");
+        assert_eq!(
+            String::from_utf8(app.osc52_buf.clone()).unwrap(),
+            expected_osc
+        );
+
+        // `zi` in normal mode with draft text preserves composer content
+        app.osc52_buf.clear();
+        app.set_composer_text("draft reply");
+        app.composer.mode = EditorMode::Normal;
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(app.get_composer_text(), "draft reply");
+        assert_eq!(last_notice(&app), "copied ses_q");
+        assert_eq!(
+            String::from_utf8(app.osc52_buf.clone()).unwrap(),
+            expected_osc
+        );
+
+        // `:id` command stays local
+        app.osc52_buf.clear();
+        app.execute_app_command(":id");
+        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(last_notice(&app), "copied ses_q");
+        assert_eq!(
+            String::from_utf8(app.osc52_buf.clone()).unwrap(),
+            expected_osc
+        );
+
+        // `/id` stays local and clears composer
+        app.osc52_buf.clear();
+        app.set_composer_text("");
+        app.composer.mode = EditorMode::Insert;
+        type_str(&mut app, "/id");
+        submit(&mut app);
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(app.is_composer_empty());
+        assert_eq!(last_notice(&app), "copied ses_q");
+        assert_eq!(
+            String::from_utf8(app.osc52_buf.clone()).unwrap(),
+            expected_osc
+        );
+
+        // `//id` goes upstream untouched
+        app.composer.mode = EditorMode::Insert;
+        type_str(&mut app, "//id");
+        submit(&mut app);
+        assert_eq!(cmd_rx.try_recv().unwrap(), UiCommand::Line("//id".into()));
     }
 
     #[test]
