@@ -16,6 +16,7 @@ pub enum Action {
     ToggleThoughts,
     ToggleJson,
     ToggleMaximize,
+    CopySessionId,
     OpenCommand,
     OpenModelPicker,
     CycleModelNext,
@@ -79,6 +80,7 @@ pub fn resolve(
                             KeyCode::Char('t') => return Action::ToggleThoughts,
                             KeyCode::Char('j') => return Action::ToggleJson,
                             KeyCode::Char('m') => return Action::ToggleMaximize,
+                            KeyCode::Char('i') => return Action::CopySessionId,
                             _ => return Action::Edtui(key_event),
                         }
                     }
@@ -429,6 +431,18 @@ mod tests {
                     Some('z'),
                 ),
                 Action::ToggleMaximize
+            );
+        }
+        // 'i' with prefix 'z' -> CopySessionId, whether or not the composer is empty
+        for empty in [true, false] {
+            assert_eq!(
+                resolve(
+                    EditorMode::Normal,
+                    empty,
+                    key(KeyCode::Char('i')),
+                    Some('z'),
+                ),
+                Action::CopySessionId
             );
         }
         // any other key with prefix 'z' -> Edtui

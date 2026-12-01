@@ -140,6 +140,7 @@ Press `Esc` or `Ctrl-C` from insert mode to enter normal mode. Press `i` or `a` 
 | `z t` | Toggle thoughts expansion (collapse/expand model reasoning blocks; expanded by default). |
 | `z j` | Toggle JSON payload expansion (expand/collapse structured user messages). |
 | `z m` | Toggle a maximized composer. `/quote` turns it on; sending, clearing, or editing the composer to empty turns it off. |
+| `z i` | Copy the current session's goose session id (e.g. `20261201_57`) to the system clipboard via ANSI OSC 52 and flash a `copied <id>` notice (also `/id` or `:id`). |
 | `Ctrl-X m` | Open model picker overlay (in both Normal and Insert modes). |
 | `F2` | Cycle to next recent model without reordering recents (in both Normal and Insert modes). |
 | `Shift-F2` | Cycle to previous recent model without reordering recents (in both Normal and Insert modes). |
@@ -184,6 +185,7 @@ Commands can be executed either from the `:` command line or by typing them dire
 | `/quote` with notes | `:quote` with notes | Pass notes taken while reading to guide selection (as a **floor, not a ceiling**: every passage a note addresses is kept, and the model still selects everything else that needs you) and prefill answers under their matching `> ` blocks. Three ways to pass notes: (1) multi-line in the composer: `/quote [N\|prev]` followed by a newline and your notes; (2) inline separator on `/` or `:`: `/quote [N\|prev] -- <notes>`; (3) type notes in the composer while reading, then run `:quote [N\|prev] --` (plain `:quote` without `--` still keeps composer text as a draft below the quote). Notes bypass the 4000-byte short-circuit so short spans can still be prefilled. Any note that matches no kept passage is shown at the end under `# unmatched notes` so nothing is lost; when a trimmed `/quote N` leaves notes unmatched and skipped earlier replies since your last prompt, honk chat adds a `# <N> earlier replies since your last prompt were not searched; try /quote` line right under `# unmatched notes`. Cancelling, sending a prompt mid-trim, an error, or an older honkd that ignores `notes` preserves your notes. |
 | Quote format | | Every form loads replies into the composer, oldest first, each quoted with `> ` under a `# MM-DD HH:MM (trigger)` header, and maximizes the composer in normal mode. A turn counts only if the agent wrote reply text in it; thoughts, tool calls and the message that started the turn (a stall-watch wake, a swarm message, or your own prompt) are left out, and `/compact` turns are skipped. The trigger is `you`, `wake: <reason>`, `swarm: <sender>`, `scheduled`, `goose` (a prompt goose wrote itself), or `start`; `in progress` marks a reply still streaming. `/quote` replaces the composer; `:quote` keeps your draft below the quotes. No `/quote` form is sent upstream. |
 | `/yank` | `:yank` | Copy the text of the latest assistant message to the system clipboard via ANSI OSC 52 (refused if >100 KB base64). |
+| `/id` | `:id` | Copy the current session's goose session id (e.g. `20261201_57`) to the system clipboard via ANSI OSC 52 and flash a `copied <id>` notice (same as `zi` in normal mode). |
 | — | `:dump` | Write entire transcript to a temporary markdown file (`honk-dump-*.md`) and open in `$PAGER` or `$EDITOR` (defaults to `less -R`). |
 | — | `:json` | Toggle JSON payload expansion (`zj`). |
 | `//text` | — | Escape sequence: sends literal `/text` as a user message instead of parsing as a command. |
@@ -454,6 +456,7 @@ After sending the prompt, `honk launch` auto-opens the new session in a new nvim
 - **Terminal Selection**: Mouse capture is intentionally disabled. Native terminal mouse selection (click and drag, Shift-drag in certain terminals) and standard copy shortcuts (`Ctrl-Shift-C`, `Cmd-C`) work out of the box.
 - **Mouse Wheel**: Alternate-scroll mode (`\x1b[?1007h`) is enabled so mouse wheel gestures scroll the viewport smoothly.
 - **OSC 52 Yank (`:yank`)**: Copies the complete markdown text of the most recent assistant message directly to your system clipboard using standard ANSI OSC 52 sequences (refused with a warning notice if base64 size exceeds 100 KB).
+- **OSC 52 Session ID (`zi`, `/id`, `:id`)**: Copies the current session's goose native session id (e.g. `20261201_57`) directly to your system clipboard via ANSI OSC 52 and flashes a `copied <id>` notice.
 - **Dump (`:dump`)**: Exports the complete formatted session markdown to a temporary file and launches `$PAGER` or `$EDITOR` (e.g. `less -R`) with the terminal suspended and event reading paused.
 
 ---
