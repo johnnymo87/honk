@@ -4040,7 +4040,7 @@ mod tests {
 
     #[test]
     fn test_user_block_human_vs_assistant_snapshot() {
-        use crate::tui::transcript::{USER_BAR, USER_BAR_HUMAN, USER_BG};
+        use crate::tui::transcript::{USER_BAR, USER_BAR_HUMAN, USER_BG, USER_FG};
         use ratatui::style::Color;
 
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
@@ -4052,10 +4052,10 @@ mod tests {
         ));
         app.handle_ui_event(assistant_chunk_event(
             "a1",
-            "I'll search for the homepage button.",
+            "# Heading\n\nI'll search for the homepage button.",
         ));
 
-        let backend = TestBackend::new(60, 12);
+        let backend = TestBackend::new(60, 14);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
 
@@ -4076,7 +4076,8 @@ mod tests {
         assert_eq!(row_text(2).trim_end(), USER_BAR);
 
         // Every cell across the full transcript width of all 3 rows has USER_BG,
-        // and column area.x has USER_BAR with USER_BAR_HUMAN foreground.
+        // text cells carry explicit light USER_FG, and column area.x has USER_BAR
+        // with USER_BAR_HUMAN foreground.
         for y in 0..3 {
             let bar_cell = &buf[(area.x, y)];
             assert_eq!(bar_cell.symbol(), USER_BAR, "row {y} bar glyph");
@@ -4090,15 +4091,24 @@ mod tests {
                 );
             }
         }
+        assert_eq!(buf[(area.x + 3, 1)].fg, USER_FG, "user prompt text fg");
 
         // Row 3: blank separator on plain background
         assert_eq!(row_text(3).trim(), "");
         assert_eq!(buf[(area.x, 3)].bg, Color::Reset);
 
-        // Row 4: assistant reply on plain background (no bar, no tint)
-        assert!(row_text(4).contains("I'll search for the homepage button."));
+        // Row 4: assistant H1 heading must NOT bleed cyan/underline across blank trailing cells
+        assert!(row_text(4).contains("Heading"), "row 4: {:?}", row_text(4));
         assert_ne!(buf[(area.x, 4)].symbol(), USER_BAR);
-        assert_eq!(buf[(area.x, 4)].bg, Color::Reset);
+        assert_eq!(
+            buf[(area.right() - 1, 4)].bg,
+            Color::Reset,
+            "assistant H1 trailing cell must stay on plain background"
+        );
+        assert!(
+            buf[(area.right() - 1, 4)].modifier.is_empty(),
+            "assistant H1 trailing cell must not carry heading modifiers"
+        );
     }
 
     #[test]

@@ -1650,6 +1650,9 @@ fn render_array_item(
 pub(crate) const USER_BAR: &str = "┃";
 /// Subtle raised background tint (xterm-256 #303030) that works in 256-color and truecolor terminals.
 pub(crate) const USER_BG: Color = Color::Indexed(236);
+/// Explicit light text foreground (xterm-256 #d0d0d0) paired with `USER_BG` so prompts stay readable
+/// even on light-background terminals.
+pub(crate) const USER_FG: Color = Color::Indexed(252);
 /// Accent bar color for human-typed prompts (`Trigger::You`), matching opencode's blue accent.
 pub(crate) const USER_BAR_HUMAN: Color = Color::Indexed(75);
 /// Accent bar color for injected/automated user-role prompts (swarm, stall-watch wake, scheduled, goose).
@@ -1675,7 +1678,7 @@ fn user_block_styles(raw: &str, color: bool) -> (Style, Style) {
     } else {
         USER_BAR_INJECTED
     };
-    let row_style = Style::default().bg(USER_BG);
+    let row_style = Style::default().fg(USER_FG).bg(USER_BG);
     let bar_style = Style::default().fg(bar_fg).bg(USER_BG);
     (bar_style, row_style)
 }
@@ -1837,12 +1840,16 @@ fn ends_with_unclosed_code_block(s: &str) -> bool {
 }
 
 fn to_owned_line(line: Line<'_>) -> Line<'static> {
+    // Merge any line-level style (e.g. tui-markdown H1's `on_cyan().bold().underlined()`)
+    // into the text spans rather than keeping it on `Line::style`, so per-row `Line` widget
+    // rendering does not paint background/underline across blank trailing columns.
+    let line_style = line.style;
     let spans: Vec<Span<'static>> = line
         .spans
         .into_iter()
-        .map(|s| Span::styled(s.content.into_owned(), s.style))
+        .map(|s| Span::styled(s.content.into_owned(), line_style.patch(s.style)))
         .collect();
-    Line::from(spans).style(line.style)
+    Line::from(spans)
 }
 
 fn looks_like_json_opening(text: &str) -> bool {
