@@ -2141,7 +2141,7 @@ fn get_tools(self_grant: bool) -> Value {
                     },
                     "tag": {
                         "type": "string",
-                        "description": "Optional tag for oc-tags cost attribution."
+                        "description": "Optional tag for session-tags cost attribution."
                     }
                 },
                 "required": ["machine", "directory", "prompt"]
