@@ -1574,7 +1574,7 @@ impl Session {
         self.turn.client_prompts = client_prompts;
         self.sync_inflight().await;
 
-        self.fan_out_reset_and_replay();
+        self.fan_out_reset_and_replay().await;
 
         self.suppressed_keys = keys;
         self.state = ActorState::Live;
@@ -2338,35 +2338,78 @@ impl Session {
                 "Session {sid}: turn failed (kind={kind} upstream_id={upstream_id} method={method}): {redacted_msg}"
             );
         }
-        let mut s = self.state_store.lock().await;
-        let res = match outcome {
-            crate::turn::TurnOutcome::Clean => {
-                if !s.turn_errors.contains_key(&sid) {
-                    return;
+        let mut failed_frame: Option<Value> = None;
+        let res = {
+            let mut s = self.state_store.lock().await;
+            match outcome {
+                crate::turn::TurnOutcome::Clean => {
+                    if !s.turn_errors.contains_key(&sid) {
+                        return;
+                    }
+                    s.mutate(|st| {
+                        st.turn_errors.remove(&sid);
+                    })
                 }
-                s.mutate(|st| {
-                    st.turn_errors.remove(&sid);
-                })
-            }
-            crate::turn::TurnOutcome::Failed { kind, message } => {
-                let at_unix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                s.mutate(|st| {
-                    st.turn_errors.insert(
-                        sid.clone(),
-                        crate::state::TurnErrorRecord {
-                            kind,
-                            message,
-                            at_unix,
-                        },
-                    );
-                })
+                crate::turn::TurnOutcome::Failed { kind, message } => {
+                    let at_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let redactor = Redactor::from_env();
+                    let redacted_msg = crate::turn::capped(redactor.redact_string(&message));
+                    failed_frame = Some(json!({
+                        "jsonrpc": "2.0",
+                        "method": honk_wire::method::TURN_ERROR,
+                        "params": {
+                            "sessionId": sid,
+                            "kind": kind,
+                            "message": redacted_msg,
+                            "at": at_unix,
+                        }
+                    }));
+                    s.mutate(|st| {
+                        st.turn_errors.insert(
+                            sid.clone(),
+                            crate::state::TurnErrorRecord {
+                                kind,
+                                message,
+                                at_unix,
+                            },
+                        );
+                    })
+                }
             }
         };
         if let Err(e) = res {
             tracing::warn!("Session {sid}: failed to persist turn error state: {e:#}");
+        }
+        if let Some(frame) = failed_frame {
+            match self.log.append(vec![(None, frame)]) {
+                Ok(mut stamped) => {
+                    if let Some(f) = stamped.pop() {
+                        self.fan_out_stamped(&f, true);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Session {sid}: failed to log _honk/turn_error: {e:#}");
+                }
+            }
+        }
+    }
+
+    async fn listed_turn_error_json(&self) -> Value {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let s = self.state_store.lock().await;
+        match s.listed_turn_error(&self.sid, now_unix) {
+            Some(e) => json!({
+                "kind": e.kind,
+                "message": e.message,
+                "at": e.at_unix,
+            }),
+            None => Value::Null,
         }
     }
 
@@ -3024,6 +3067,7 @@ impl Session {
                     load_reply_frame.to_string().into(),
                 ));
 
+                let last_error = self.listed_turn_error_json().await;
                 let replay_done_frame = json!({
                     "jsonrpc": "2.0",
                     "method": "_honk/replay_done",
@@ -3031,6 +3075,8 @@ impl Session {
                         "sessionId": self.sid,
                         "epoch": head.epoch,
                         "seq": head.seq,
+                        "running": self.turn.is_running(),
+                        "lastError": last_error,
                     }
                 });
                 msgs.push(axum::extract::ws::Message::Text(
@@ -3951,7 +3997,7 @@ impl Session {
                 self.sync_inflight().await;
                 self.fail_pending_requests("connection_replaced");
 
-                self.fan_out_reset_and_replay();
+                self.fan_out_reset_and_replay().await;
 
                 for ev in initial_events {
                     self.on_upstream(ev).await;
@@ -4563,7 +4609,7 @@ impl Session {
         }
     }
 
-    fn fan_out_reset_and_replay(&self) {
+    async fn fan_out_reset_and_replay(&self) {
         let head = self.log.head();
         let reset_frame = json!({
             "jsonrpc": "2.0",
@@ -4573,6 +4619,7 @@ impl Session {
                 "epoch": head.epoch,
             }
         });
+        let last_error = self.listed_turn_error_json().await;
         let replay_done_frame = json!({
             "jsonrpc": "2.0",
             "method": "_honk/replay_done",
@@ -4580,6 +4627,8 @@ impl Session {
                 "sessionId": self.sid,
                 "epoch": head.epoch,
                 "seq": head.seq,
+                "running": self.turn.is_running(),
+                "lastError": last_error,
             }
         });
 
@@ -4864,7 +4913,7 @@ impl Session {
                 .join(format!("{}.replies.jsonl", self.sid)),
         );
         self.sync_inflight().await;
-        self.fan_out_reset_and_replay();
+        self.fan_out_reset_and_replay().await;
 
         let save_res = {
             let mut s = self.state_store.lock().await;
@@ -5059,7 +5108,7 @@ impl Session {
                 .join(format!("{}.replies.jsonl", self.sid)),
         );
         self.sync_inflight().await;
-        self.fan_out_reset_and_replay();
+        self.fan_out_reset_and_replay().await;
 
         let cleared = next_opt.is_none();
         let sidecar_res = if next_opt.is_some() {

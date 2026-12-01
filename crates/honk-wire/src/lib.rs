@@ -20,6 +20,7 @@ pub mod method {
     pub const GAP: &str = "_honk/gap";
     pub const EVICTED: &str = "_honk/evicted";
     pub const NOTICE: &str = "_honk/notice";
+    pub const TURN_ERROR: &str = "_honk/turn_error";
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -190,6 +191,25 @@ pub fn frame_cursor(frame: &Value) -> Option<Cursor> {
     frame
         .pointer("/params/_meta/honk")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+/// Extracts a Unix timestamp (seconds) from a frame, preferring goose's
+/// `params.update._meta.goose.created`, then `params.at`, then honkd's
+/// `params._meta.honk.ts`.
+pub fn frame_timestamp(frame: &Value) -> Option<i64> {
+    frame
+        .pointer("/params/update/_meta/goose/created")
+        .or_else(|| frame.pointer("/params/at"))
+        .or_else(|| frame.pointer("/params/_meta/honk/ts"))
+        .and_then(Value::as_i64)
+}
+
+/// Returns true if an update is a mid-turn steer message (`_meta.goose.steer == true`).
+pub fn is_steer_update(update: &Value) -> bool {
+    update
+        .pointer("/_meta/goose/steer")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Minimal transcript reducer (superseded by honk-transcript in M2).

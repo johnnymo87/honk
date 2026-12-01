@@ -97,7 +97,7 @@ fn encode_line(
     })
 }
 
-fn stamp_frame(frame: &mut Value, epoch: u64, seq: u64) {
+fn stamp_frame(frame: &mut Value, epoch: u64, seq: u64, ts: Option<u64>) {
     if !frame.is_object() {
         return;
     }
@@ -127,10 +127,14 @@ fn stamp_frame(frame: &mut Value, epoch: u64, seq: u64) {
     if !meta.is_object() {
         *meta = serde_json::json!({});
     }
-    meta.as_object_mut().unwrap().insert(
-        "honk".into(),
-        serde_json::json!({ "epoch": epoch, "seq": seq }),
-    );
+    let effective_ts = ts.or_else(|| meta.pointer("/honk/ts").and_then(Value::as_u64));
+    let honk_meta = match effective_ts {
+        Some(t) => serde_json::json!({ "epoch": epoch, "seq": seq, "ts": t }),
+        None => serde_json::json!({ "epoch": epoch, "seq": seq }),
+    };
+    meta.as_object_mut()
+        .unwrap()
+        .insert("honk".into(), honk_meta);
 }
 
 #[derive(Debug)]
@@ -191,7 +195,7 @@ impl SessionLog {
                 "logged frame must be a notification (has method, no id)"
             );
             seq += 1;
-            stamp_frame(&mut frame, epoch, seq);
+            stamp_frame(&mut frame, epoch, seq, None);
             if let Some(id) = upstream_id {
                 last_upstream_id = Some(last_upstream_id.map_or(id, |prev| prev.max(id)));
             }
@@ -320,11 +324,15 @@ impl SessionLog {
         })
     }
 
-    /// Stamp params._meta.honk = {epoch, seq} and append as ONE write. Returns the stamped frames.
+    /// Stamp params._meta.honk = {epoch, seq, ts} and append as ONE write. Returns the stamped frames.
     pub fn append(&mut self, frames: Vec<(Option<u64>, Value)>) -> Result<Vec<Value>> {
         if frames.is_empty() {
             return Ok(Vec::new());
         }
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let mut stamped = Vec::with_capacity(frames.len());
         let mut new_entries = Vec::with_capacity(frames.len());
         let mut seq = self.head().seq;
@@ -337,7 +345,7 @@ impl SessionLog {
                 "appended frame must be a notification (has method, no id)"
             );
             seq += 1;
-            stamp_frame(&mut frame, self.epoch, seq);
+            stamp_frame(&mut frame, self.epoch, seq, Some(now_unix));
             if let Some(id) = upstream_id {
                 self.last_processed_id =
                     Some(self.last_processed_id.map_or(id, |prev| prev.max(id)));
@@ -782,6 +790,13 @@ mod tests {
             honk_wire::frame_cursor(&log.entries[0].frame()),
             Some(honk_wire::Cursor { epoch: 4, seq: 1 })
         );
+        assert!(
+            log.entries[0]
+                .frame()
+                .pointer("/params/_meta/honk/ts")
+                .is_none(),
+            "SessionLog::create must not stamp wall-clock ts on historical export frames"
+        );
 
         let entries = log
             .append(vec![(Some(10), chunk("m", "appended"))])
@@ -789,6 +804,41 @@ mod tests {
         assert_eq!(
             honk_wire::frame_cursor(&entries[0]),
             Some(honk_wire::Cursor { epoch: 4, seq: 2 })
+        );
+        assert!(
+            entries[0]
+                .pointer("/params/_meta/honk/ts")
+                .and_then(Value::as_u64)
+                .is_some(),
+            "SessionLog::append must stamp unix ts"
+        );
+
+        // Rewriting via SessionLog::create (e.g. undo/redo/rebuild) must preserve
+        // existing ts on carried frames while leaving fresh export frames unstamped.
+        let preserved_ts = entries[0]
+            .pointer("/params/_meta/honk/ts")
+            .and_then(Value::as_u64)
+            .unwrap();
+        let p2 = d.path().join("s2.jsonl");
+        let log2 = SessionLog::create(
+            &p2,
+            5,
+            None,
+            vec![(None, chunk("m", "export")), (None, entries[0].clone())],
+        )
+        .unwrap();
+        assert!(
+            log2.entries[0]
+                .frame()
+                .pointer("/params/_meta/honk/ts")
+                .is_none()
+        );
+        assert_eq!(
+            log2.entries[1]
+                .frame()
+                .pointer("/params/_meta/honk/ts")
+                .and_then(Value::as_u64),
+            Some(preserved_ts)
         );
     }
 

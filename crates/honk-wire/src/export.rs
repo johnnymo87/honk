@@ -157,6 +157,9 @@ pub fn to_updates(export: &Value, sid: &str) -> Vec<Value> {
         if let Some(created) = msg.get("created") {
             goose_meta.insert("created".to_string(), created.clone());
         }
+        if msg.pointer("/metadata/steer").and_then(Value::as_bool) == Some(true) {
+            goose_meta.insert("steer".to_string(), Value::Bool(true));
+        }
 
         let content = match msg.get("content").and_then(Value::as_array) {
             Some(c) => c,
