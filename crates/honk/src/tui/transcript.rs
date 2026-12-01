@@ -1348,7 +1348,7 @@ fn render_structured_json(val: &OrderedValue, width: u16, count: usize) -> Vec<L
             if is_empty_value(v) {
                 continue;
             }
-            render_value_lines(&mut raw_lines, Some(key), v, 0, 0);
+            render_value_lines(&mut raw_lines, Some(key), v, 0, 0, width);
         }
     } else if let Some(arr) = val.as_array() {
         if arr.is_empty() {
@@ -1366,7 +1366,7 @@ fn render_structured_json(val: &OrderedValue, width: u16, count: usize) -> Vec<L
             if is_empty_value(item) {
                 continue;
             }
-            render_array_item(&mut raw_lines, item, 0, 0);
+            render_array_item(&mut raw_lines, item, 0, 0, width);
         }
     }
 
@@ -1389,6 +1389,7 @@ fn render_value_lines(
     v: &OrderedValue,
     depth: usize,
     indent: usize,
+    width: u16,
 ) {
     let label_style = if depth == 0 {
         Style::default()
@@ -1476,12 +1477,15 @@ fn render_value_lines(
                         indent,
                     ));
                 }
-                let md = tui_markdown::from_str(s_str);
-                let sub_prefix = " ".repeat(indent + 2);
                 let sub_indent = indent + 2;
-                for line in md.lines {
+                let md_lines = super::markdown::render_markdown(
+                    s_str,
+                    width.saturating_sub(sub_indent as u16),
+                );
+                let sub_prefix = " ".repeat(sub_indent);
+                for line in md_lines {
                     let mut spans = vec![Span::raw(sub_prefix.clone())];
-                    spans.extend(to_owned_spans(line.spans));
+                    spans.extend(line.spans);
                     raw_lines.push((Line::from(spans), sub_indent));
                 }
             }
@@ -1501,7 +1505,7 @@ fn render_value_lines(
                 if is_empty_value(item) {
                     continue;
                 }
-                render_array_item(raw_lines, item, depth + 1, indent + 2);
+                render_array_item(raw_lines, item, depth + 1, indent + 2, width);
             }
         }
         OrderedValue::Object(sub_map) => {
@@ -1520,7 +1524,7 @@ fn render_value_lines(
                 if is_empty_value(sub_v) {
                     continue;
                 }
-                render_value_lines(raw_lines, Some(sub_k), sub_v, depth + 1, sub_indent);
+                render_value_lines(raw_lines, Some(sub_k), sub_v, depth + 1, sub_indent, width);
             }
         }
     }
@@ -1531,21 +1535,22 @@ fn render_array_item(
     item: &OrderedValue,
     depth: usize,
     indent: usize,
+    width: u16,
 ) {
     let sub_label_style = Style::default().add_modifier(Modifier::BOLD);
     let prefix = " ".repeat(indent);
 
     if let Some(s) = item.as_str() {
-        let md = tui_markdown::from_str(s);
         let h_indent = indent + 2;
-        for (idx, line) in md.lines.into_iter().enumerate() {
+        let md_lines = super::markdown::render_markdown(s, width.saturating_sub(h_indent as u16));
+        for (idx, line) in md_lines.into_iter().enumerate() {
             let (bullet_prefix, cur_h_indent) = if idx == 0 {
                 (format!("{prefix}• "), h_indent)
             } else {
                 (format!("{prefix}  "), h_indent)
             };
             let mut spans = vec![Span::raw(bullet_prefix)];
-            spans.extend(to_owned_spans(line.spans));
+            spans.extend(line.spans);
             raw_lines.push((Line::from(spans), cur_h_indent));
         }
     } else if let Some(obj) = item.as_object() {
@@ -1592,12 +1597,15 @@ fn render_array_item(
                             ]),
                             indent + 2,
                         ));
-                        let md = tui_markdown::from_str(s_sub);
-                        let deep_prefix = format!("{prefix}    ");
                         let deep_indent = indent + 4;
-                        for line in md.lines {
+                        let md_lines = super::markdown::render_markdown(
+                            s_sub,
+                            width.saturating_sub(deep_indent as u16),
+                        );
+                        let deep_prefix = format!("{prefix}    ");
+                        for line in md_lines {
                             let mut spans = vec![Span::raw(deep_prefix.clone())];
-                            spans.extend(to_owned_spans(line.spans));
+                            spans.extend(line.spans);
                             raw_lines.push((Line::from(spans), deep_indent));
                         }
                     }
@@ -1614,7 +1622,7 @@ fn render_array_item(
                         if is_empty_value(el) {
                             continue;
                         }
-                        render_array_item(raw_lines, el, depth + 1, indent + 4);
+                        render_array_item(raw_lines, el, depth + 1, indent + 4, width);
                     }
                 }
                 OrderedValue::Object(deep_obj) => {
@@ -1629,7 +1637,7 @@ fn render_array_item(
                         if is_empty_value(dv) {
                             continue;
                         }
-                        render_value_lines(raw_lines, Some(dk), dv, depth + 1, indent + 4);
+                        render_value_lines(raw_lines, Some(dk), dv, depth + 1, indent + 4, width);
                     }
                 }
             }
@@ -1839,19 +1847,6 @@ fn ends_with_unclosed_code_block(s: &str) -> bool {
     open_fence.is_some()
 }
 
-fn to_owned_line(line: Line<'_>) -> Line<'static> {
-    // Merge any line-level style (e.g. tui-markdown H1's `on_cyan().bold().underlined()`)
-    // into the text spans rather than keeping it on `Line::style`, so per-row `Line` widget
-    // rendering does not paint background/underline across blank trailing columns.
-    let line_style = line.style;
-    let spans: Vec<Span<'static>> = line
-        .spans
-        .into_iter()
-        .map(|s| Span::styled(s.content.into_owned(), line_style.patch(s.style)))
-        .collect();
-    Line::from(spans)
-}
-
 fn looks_like_json_opening(text: &str) -> bool {
     let trimmed = text.trim_start();
     if trimmed.starts_with("{\"") || trimmed.starts_with("[{") || trimmed.starts_with("[\"") {
@@ -1907,9 +1902,8 @@ fn render_assistant(raw: &str, is_streaming: bool, width: u16) -> Vec<Line<'stat
                 out_lines.extend(wrap_line(Line::from(line.to_string()), width as usize));
             }
         } else {
-            let md_text = tui_markdown::from_str(committed);
+            let mut lines = super::markdown::render_markdown(committed, width);
             let unclosed = ends_with_unclosed_code_block(committed);
-            let mut lines = md_text.lines;
             if unclosed
                 && !lines.is_empty()
                 && let Some(last) = lines.last()
@@ -1920,8 +1914,7 @@ fn render_assistant(raw: &str, is_streaming: bool, width: u16) -> Vec<Line<'stat
                 }
             }
             for line in lines {
-                let owned = to_owned_line(line);
-                out_lines.extend(wrap_line(owned, width as usize));
+                out_lines.extend(wrap_line(line, width as usize));
             }
         }
     }
@@ -4122,5 +4115,40 @@ mod tests {
             "MCP catalog not configured (honkd --mcp-catalog)"
         );
         assert_eq!(err_notices[0].kind, NoticeKind::Error);
+    }
+
+    #[test]
+    fn test_structured_json_string_markdown_table_fits_width() {
+        let mut transcript = Transcript::new();
+        let payload = json!({
+            "report": "| Source | Details | Status |\n|---|---|---|\n| alpha | a long description that would overflow without fitting | done |\n"
+        });
+        let frame = make_chunk_frame("agent_message_chunk", "msg_json_tbl", &payload.to_string());
+        transcript.apply_frame(&frame);
+
+        let lines = transcript.render_block(0, 40);
+        let plain: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let top = plain.iter().find(|l| l.contains('┌')).unwrap_or_else(|| {
+            panic!(
+                "expected boxed table in structured JSON:\n{}",
+                plain.join("\n")
+            )
+        });
+        assert!(
+            top.trim().starts_with('┌') && top.trim().ends_with('┐'),
+            "table border wrapped inside structured JSON:\n{}",
+            plain.join("\n")
+        );
+        for l in lines.iter() {
+            let w: usize = l
+                .spans
+                .iter()
+                .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
+                .sum();
+            assert!(w <= 40, "structured JSON line overflowed 40 ({w}): {l:?}");
+        }
     }
 }

@@ -2,6 +2,7 @@ pub mod activity;
 pub mod app;
 pub mod composer;
 pub mod keys;
+pub mod markdown;
 pub mod model_picker;
 pub mod status;
 pub mod transcript;
