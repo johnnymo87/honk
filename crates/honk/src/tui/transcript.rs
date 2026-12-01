@@ -75,6 +75,7 @@ pub struct Transcript {
     pub thoughts_expanded: bool,
     pub tools_expanded: bool,
     pub json_expanded: bool,
+    pub color: bool,
     pub active_run: Option<String>,
     pub usage: Option<honk_wire::Usage>,
     pub layout_cache: HashMap<LayoutKey, CachedBlock>,
@@ -103,6 +104,7 @@ impl Transcript {
             thoughts_expanded: true,
             tools_expanded: false,
             json_expanded: false,
+            color: color_enabled_from_env(),
             active_run: None,
             usage: None,
             layout_cache: HashMap::new(),
@@ -132,6 +134,7 @@ impl Transcript {
                 fresh.thoughts_expanded = self.thoughts_expanded;
                 fresh.tools_expanded = self.tools_expanded;
                 fresh.json_expanded = self.json_expanded;
+                fresh.color = self.color;
                 fresh.active_run = self.active_run.clone();
                 fresh.next_notice_id = self.next_notice_id;
                 self.pending_rebuild = Some(Box::new(fresh));
@@ -451,6 +454,17 @@ impl Transcript {
         self.cached_prefix_sums = None;
     }
 
+    pub fn set_color(&mut self, color: bool) {
+        if self.color != color {
+            self.color = color;
+            self.layout_cache.clear();
+            self.cached_prefix_sums = None;
+        }
+        if let Some(ref mut fresh) = self.pending_rebuild {
+            fresh.color = color;
+        }
+    }
+
     pub fn render_block(&mut self, block_idx: usize, width: u16) -> Arc<[Line<'static>]> {
         if block_idx >= self.blocks.len() {
             return Arc::new([]);
@@ -499,7 +513,7 @@ impl Transcript {
                     {
                         count += 1;
                     }
-                    render_user(&block.text, count, self.json_expanded, width)
+                    render_user(&block.text, count, self.json_expanded, self.color, width)
                 }
             }
             BlockKind::Assistant => render_assistant(&block.text, is_streaming, width),
@@ -1088,7 +1102,10 @@ pub fn wrap_line_with_indent(
 
 fn needs_separator(prev_kind: BlockKind, curr_kind: BlockKind) -> bool {
     if prev_kind == curr_kind {
-        return false;
+        // Distinct consecutive user blocks get a blank separator so their tinted
+        // cards do not merge visually; collapsed duplicates render 0 lines and
+        // never reach the separator insert.
+        return prev_kind == BlockKind::User;
     }
     // Consecutive tools form a group: no separator between tools. A thought gets
     // a blank line before the reply too: expanded, it can run to many lines.
@@ -1312,38 +1329,20 @@ fn extract_wake_summary(val: &OrderedValue, max_len: usize) -> String {
     }
 }
 
-fn render_structured_json(
-    val: &OrderedValue,
-    width: u16,
-    is_user: bool,
-    count: usize,
-) -> Vec<Line<'static>> {
+fn render_structured_json(val: &OrderedValue, width: u16, count: usize) -> Vec<Line<'static>> {
     let mut raw_lines: Vec<(Line<'static>, usize)> = Vec::new();
 
     if let Some(map) = val.as_object() {
         if map.is_empty() {
             // Empty {} reply: render raw text rather than zero lines
-            let line = Line::from(val.to_string());
-            return if is_user {
-                let mut l = Line::from(vec![
-                    Span::styled(
-                        "> ".to_string(),
-                        Style::default()
-                            .add_modifier(Modifier::BOLD)
-                            .fg(Color::Yellow),
-                    ),
-                    Span::raw(val.to_string()),
-                ]);
-                if count > 1 {
-                    l.spans.push(Span::styled(
-                        format!(" ×{count}"),
-                        Style::default().add_modifier(Modifier::DIM),
-                    ));
-                }
-                wrap_line_with_indent(l, width as usize, 2)
-            } else {
-                wrap_line(line, width as usize)
-            };
+            let mut l = Line::from(val.to_string());
+            if count > 1 {
+                l.spans.push(Span::styled(
+                    format!(" ×{count}"),
+                    Style::default().add_modifier(Modifier::DIM),
+                ));
+            }
+            return wrap_line(l, width as usize);
         }
         for (key, v) in map {
             if is_empty_value(v) {
@@ -1354,27 +1353,14 @@ fn render_structured_json(
     } else if let Some(arr) = val.as_array() {
         if arr.is_empty() {
             // Empty [] reply: render raw text rather than zero lines
-            let line = Line::from(val.to_string());
-            return if is_user {
-                let mut l = Line::from(vec![
-                    Span::styled(
-                        "> ".to_string(),
-                        Style::default()
-                            .add_modifier(Modifier::BOLD)
-                            .fg(Color::Yellow),
-                    ),
-                    Span::raw(val.to_string()),
-                ]);
-                if count > 1 {
-                    l.spans.push(Span::styled(
-                        format!(" ×{count}"),
-                        Style::default().add_modifier(Modifier::DIM),
-                    ));
-                }
-                wrap_line_with_indent(l, width as usize, 2)
-            } else {
-                wrap_line(line, width as usize)
-            };
+            let mut l = Line::from(val.to_string());
+            if count > 1 {
+                l.spans.push(Span::styled(
+                    format!(" ×{count}"),
+                    Style::default().add_modifier(Modifier::DIM),
+                ));
+            }
+            return wrap_line(l, width as usize);
         }
         for item in arr {
             if is_empty_value(item) {
@@ -1384,27 +1370,15 @@ fn render_structured_json(
         }
     }
 
-    let prefix_style = Style::default()
-        .add_modifier(Modifier::BOLD)
-        .fg(Color::Yellow);
-
     let mut out = Vec::new();
     for (i, (mut line, hanging_indent)) in raw_lines.into_iter().enumerate() {
-        let total_indent = if is_user {
-            let pfx = if i == 0 { "> " } else { "  " };
-            line.spans
-                .insert(0, Span::styled(pfx.to_string(), prefix_style));
-            if i == 0 && count > 1 {
-                line.spans.push(Span::styled(
-                    format!(" ×{count}"),
-                    Style::default().add_modifier(Modifier::DIM),
-                ));
-            }
-            hanging_indent + 2
-        } else {
-            hanging_indent
-        };
-        out.extend(wrap_line_with_indent(line, width as usize, total_indent));
+        if i == 0 && count > 1 {
+            line.spans.push(Span::styled(
+                format!(" ×{count}"),
+                Style::default().add_modifier(Modifier::DIM),
+            ));
+        }
+        out.extend(wrap_line_with_indent(line, width as usize, hanging_indent));
     }
     out
 }
@@ -1672,7 +1646,88 @@ fn render_array_item(
     }
 }
 
-fn render_user(raw: &str, count: usize, json_expanded: bool, width: u16) -> Vec<Line<'static>> {
+/// Left accent bar glyph for user-role message blocks (matches opencode's `BorderStyle::Heavy` left border).
+pub(crate) const USER_BAR: &str = "┃";
+/// Subtle raised background tint (xterm-256 #303030) that works in 256-color and truecolor terminals.
+pub(crate) const USER_BG: Color = Color::Indexed(236);
+/// Accent bar color for human-typed prompts (`Trigger::You`), matching opencode's blue accent.
+pub(crate) const USER_BAR_HUMAN: Color = Color::Indexed(75);
+/// Accent bar color for injected/automated user-role prompts (swarm, stall-watch wake, scheduled, goose).
+pub(crate) const USER_BAR_INJECTED: Color = Color::Indexed(214);
+
+/// Color is enabled unless `NO_COLOR` is set to a non-empty value (no-color.org) or `TERM=dumb`.
+pub(crate) fn color_enabled_from_env() -> bool {
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if std::env::var("TERM").is_ok_and(|t| t == "dumb") {
+        return false;
+    }
+    true
+}
+
+fn user_block_styles(raw: &str, color: bool) -> (Style, Style) {
+    if !color {
+        return (Style::default(), Style::default());
+    }
+    let bar_fg = if honk_wire::is_human_prompt(raw) {
+        USER_BAR_HUMAN
+    } else {
+        USER_BAR_INJECTED
+    };
+    let row_style = Style::default().bg(USER_BG);
+    let bar_style = Style::default().fg(bar_fg).bg(USER_BG);
+    (bar_style, row_style)
+}
+
+fn user_chrome_widths(width: u16) -> (usize, &'static str) {
+    // Normal: "┃" (1) + "  " (2) + content + right margin (2) = 5 cols chrome
+    // Narrow (width <= 6): "┃" (1) + " " (1) + content
+    if width > 6 {
+        ((width as usize).saturating_sub(5).max(1), "  ")
+    } else if width > 2 {
+        ((width as usize).saturating_sub(2).max(1), " ")
+    } else {
+        (1, "")
+    }
+}
+
+fn frame_user_lines(
+    inner_lines: Vec<Line<'static>>,
+    bar_style: Style,
+    row_style: Style,
+    left_pad: &'static str,
+    vertical_pad: bool,
+) -> Vec<Line<'static>> {
+    let mut out = Vec::with_capacity(inner_lines.len() + if vertical_pad { 2 } else { 0 });
+    let pad_row = || Line::from(Span::styled(USER_BAR, bar_style)).style(row_style);
+    if vertical_pad {
+        out.push(pad_row());
+    }
+    for mut line in inner_lines {
+        if !left_pad.is_empty() {
+            line.spans.insert(0, Span::raw(left_pad));
+        }
+        line.spans.insert(0, Span::styled(USER_BAR, bar_style));
+        line.style = line.style.patch(row_style);
+        out.push(line);
+    }
+    if vertical_pad {
+        out.push(pad_row());
+    }
+    out
+}
+
+fn render_user(
+    raw: &str,
+    count: usize,
+    json_expanded: bool,
+    color: bool,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let (bar_style, row_style) = user_block_styles(raw, color);
+    let (inner_width, left_pad) = user_chrome_widths(width);
+
     let trimmed = raw.trim();
     if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']')))
@@ -1680,7 +1735,8 @@ fn render_user(raw: &str, count: usize, json_expanded: bool, width: u16) -> Vec<
         && (val.is_object() || val.is_array())
     {
         if json_expanded {
-            return render_structured_json(&val, width, true, count);
+            let inner = render_structured_json(&val, inner_width as u16, count);
+            return frame_user_lines(inner, bar_style, row_style, left_pad, true);
         } else {
             let kb = raw.len().div_ceil(1024);
             let suffix = if count > 1 {
@@ -1689,11 +1745,12 @@ fn render_user(raw: &str, count: usize, json_expanded: bool, width: u16) -> Vec<
                 String::new()
             };
             let base_str = format!("▸ structured input · {kb} KB{suffix}");
-            let avail = (width as usize).saturating_sub(base_str.len() + 3);
+            let base_w = unicode_width::UnicodeWidthStr::width(base_str.as_str());
+            let avail = inner_width.saturating_sub(base_w);
             let summary = extract_wake_summary(&val, avail);
             let mut text = format!("▸ structured input{summary} · {kb} KB{suffix}");
-            if width > 4 && text.chars().count() > width as usize {
-                let take_c = (width as usize).saturating_sub(1);
+            if inner_width > 4 && text.chars().count() > inner_width {
+                let take_c = inner_width.saturating_sub(1);
                 let s: String = text.chars().take(take_c).collect();
                 text = format!("{s}…");
             }
@@ -1701,50 +1758,50 @@ fn render_user(raw: &str, count: usize, json_expanded: bool, width: u16) -> Vec<
                 text,
                 Style::default().add_modifier(Modifier::DIM),
             ));
-            return wrap_line(line, width as usize);
+            let inner = wrap_line(line, inner_width);
+            return frame_user_lines(inner, bar_style, row_style, left_pad, false);
         }
     }
 
-    let prefix_style = Style::default()
-        .add_modifier(Modifier::BOLD)
-        .fg(Color::Yellow);
-    let mut out = Vec::new();
+    let mut inner = Vec::new();
     let lines: Vec<&str> = raw.lines().collect();
     if lines.is_empty() {
-        let mut spans = vec![Span::styled("> ", prefix_style)];
+        let mut spans = Vec::new();
         if count > 1 {
             spans.push(Span::styled(
                 format!("×{count}"),
                 Style::default().add_modifier(Modifier::DIM),
             ));
         }
-        out.push(Line::from(spans));
-        return out;
+        inner.push(Line::from(spans));
+        return frame_user_lines(inner, bar_style, row_style, left_pad, true);
     }
 
     if count > 1 {
         let first_line = lines[0];
         let spans = vec![
-            Span::styled("> ", prefix_style),
             Span::raw(first_line.to_string()),
             Span::styled(
                 format!(" ×{count}"),
                 Style::default().add_modifier(Modifier::DIM),
             ),
         ];
-        out.extend(wrap_line_with_indent(Line::from(spans), width as usize, 2));
-        return out;
+        inner.extend(wrap_line_with_indent(Line::from(spans), inner_width, 0));
+        return frame_user_lines(inner, bar_style, row_style, left_pad, true);
     }
 
-    for (i, l) in lines.iter().enumerate() {
-        let prefix = if i == 0 { "> " } else { "  " };
-        let spans = vec![
-            Span::styled(prefix.to_string(), prefix_style),
-            Span::raw(l.to_string()),
-        ];
-        out.extend(wrap_line_with_indent(Line::from(spans), width as usize, 2));
+    for l in lines {
+        if l.is_empty() {
+            inner.push(Line::raw(""));
+        } else {
+            inner.extend(wrap_line_with_indent(
+                Line::from(Span::raw(l.to_string())),
+                inner_width,
+                0,
+            ));
+        }
     }
-    out
+    frame_user_lines(inner, bar_style, row_style, left_pad, true)
 }
 
 fn ends_with_unclosed_code_block(s: &str) -> bool {
@@ -1815,7 +1872,7 @@ fn render_assistant(raw: &str, is_streaming: bool, width: u16) -> Vec<Line<'stat
         && let Ok(val) = serde_json::from_str::<OrderedValue>(trimmed)
         && (val.is_object() || val.is_array())
     {
-        return render_structured_json(&val, width, false, 1);
+        return render_structured_json(&val, width, 1);
     }
 
     if is_streaming && looks_like_json_opening(raw) {
@@ -2804,19 +2861,20 @@ mod tests {
         transcript.apply_frame(&frame1);
         transcript.apply_frame(&frame2);
 
-        // Before append: collapsed with ×2, total height 1
-        assert_eq!(transcript.total_height(80), 1);
+        // Before append: collapsed with ×2, total height 3 (top pad + content + bottom pad)
+        assert_eq!(transcript.total_height(80), 3);
         let lines0 = transcript.render_block(0, 80);
-        let plain0: String = lines0[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        let plain0: String = lines0[1].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(plain0.ends_with("×2"));
 
         // Message 2 receives a chunk making it "nag different"
         let frame2_chunk2 = make_chunk_frame("user_message_chunk", "msg_2", " different");
         transcript.apply_frame(&frame2_chunk2);
 
-        // Now block 0 must no longer have ×2, and block 1 renders "nag different", total height 2
+        // Now block 0 must no longer have ×2, and block 1 renders with a leading blank separator
+        // + 3-line card ("nag different"), total height 3 + 1 + 3 = 7
         let lines0_after = transcript.render_block(0, 80);
-        let plain0_after: String = lines0_after[0]
+        let plain0_after: String = lines0_after[1]
             .spans
             .iter()
             .map(|s| s.content.as_ref())
@@ -2824,15 +2882,16 @@ mod tests {
         assert!(!plain0_after.contains("×"));
 
         let lines1_after = transcript.render_block(1, 80);
-        assert!(!lines1_after.is_empty());
-        let plain1_after: String = lines1_after[0]
+        assert_eq!(lines1_after.len(), 4);
+        assert_eq!(lines1_after[0].to_string(), "");
+        let plain1_after: String = lines1_after[2]
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
         assert!(plain1_after.contains("nag different"));
 
-        assert_eq!(transcript.total_height(80), 2);
+        assert_eq!(transcript.total_height(80), 7);
     }
 
     #[test]
@@ -3034,7 +3093,7 @@ mod tests {
         let frame = make_chunk_frame("user_message_chunk", "msg_user_json", &payload.to_string());
         transcript.apply_frame(&frame);
 
-        // Collapsed by default: exactly 1 dim line
+        // Collapsed by default: exactly 1 compact line with bar + dim summary
         let lines_collapsed = transcript.render_block(0, 80);
         assert_eq!(lines_collapsed.len(), 1);
         let plain_collapsed: String = lines_collapsed[0]
@@ -3042,21 +3101,22 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(plain_collapsed.starts_with("▸ structured input"));
+        assert!(plain_collapsed.starts_with("┃  ▸ structured input"));
         assert!(plain_collapsed.contains("program=example-program"));
         assert!(plain_collapsed.contains("wake_reason=activity"));
         assert!(plain_collapsed.contains("KB"));
         assert!(
-            lines_collapsed[0].spans[0]
-                .style
-                .add_modifier
-                .contains(Modifier::DIM)
+            lines_collapsed[0]
+                .spans
+                .iter()
+                .any(|s| s.content.contains("▸ structured input")
+                    && s.style.add_modifier.contains(Modifier::DIM))
         );
 
         // Toggle JSON expanded
         transcript.toggle_json();
         let lines_expanded = transcript.render_block(0, 80);
-        assert!(lines_expanded.len() > 1);
+        assert!(lines_expanded.len() > 3);
         let joined_expanded: String = lines_expanded
             .iter()
             .map(|l| {
@@ -3067,9 +3127,8 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(joined_expanded.contains("> "));
-        assert!(joined_expanded.contains("program: example-program"));
-        assert!(joined_expanded.contains("wake_reason: activity"));
+        assert!(joined_expanded.contains("┃  program: example-program"));
+        assert!(joined_expanded.contains("┃  wake_reason: activity"));
     }
 
     #[test]
@@ -3143,10 +3202,10 @@ mod tests {
 
         assert_eq!(transcript.blocks.len(), 3);
 
-        // Block 0 renders with ×3 suffix
+        // Block 0 renders as 3-line card (pad + content with ×3 suffix + pad)
         let lines0 = transcript.render_block(0, 80);
-        assert_eq!(lines0.len(), 1);
-        let plain0: String = lines0[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(lines0.len(), 3);
+        let plain0: String = lines0[1].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(plain0.contains(nag));
         assert!(plain0.ends_with("×3"), "expected ×3 suffix, got: {plain0}");
 
@@ -3156,14 +3215,14 @@ mod tests {
         let lines2 = transcript.render_block(2, 80);
         assert_eq!(lines2.len(), 0);
 
-        assert_eq!(transcript.total_height(80), 1);
+        assert_eq!(transcript.total_height(80), 3);
 
         // Applying a 4th identical message updates block 0 to ×4
         let frame4 = make_chunk_frame("user_message_chunk", "msg_4", nag);
         transcript.apply_frame(&frame4);
         let lines0_updated = transcript.render_block(0, 80);
-        assert_eq!(lines0_updated.len(), 1);
-        let plain0_updated: String = lines0_updated[0]
+        assert_eq!(lines0_updated.len(), 3);
+        let plain0_updated: String = lines0_updated[1]
             .spans
             .iter()
             .map(|s| s.content.as_ref())
@@ -3172,7 +3231,7 @@ mod tests {
             plain0_updated.ends_with("×4"),
             "expected ×4 suffix, got: {plain0_updated}"
         );
-        assert_eq!(transcript.total_height(80), 1);
+        assert_eq!(transcript.total_height(80), 3);
 
         // Markdown export contains ## User (×4) once
         let md = transcript.to_markdown();
