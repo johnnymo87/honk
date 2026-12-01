@@ -3075,7 +3075,7 @@ impl Session {
                         "sessionId": self.sid,
                         "epoch": head.epoch,
                         "seq": head.seq,
-                        "running": self.turn.run.is_some(),
+                        "running": self.turn.is_running(),
                         "lastError": last_error,
                     }
                 });
@@ -4627,7 +4627,7 @@ impl Session {
                 "sessionId": self.sid,
                 "epoch": head.epoch,
                 "seq": head.seq,
-                "running": self.turn.run.is_some(),
+                "running": self.turn.is_running(),
                 "lastError": last_error,
             }
         });

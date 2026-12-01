@@ -1183,3 +1183,28 @@ fn test_classify_and_is_human_prompt() {
     );
     assert!(!is_human_prompt("  [sw wake run=r reason=x] y"));
 }
+
+#[test]
+fn export_to_updates_preserves_steer_flag() {
+    let export = serde_json::json!({
+        "conversation": [
+            {
+                "id": "u1",
+                "role": "user",
+                "created": 1796073780,
+                "content": [{ "type": "text", "text": "start" }]
+            },
+            {
+                "id": "u_steer",
+                "role": "user",
+                "created": 1796073782,
+                "metadata": { "steer": true },
+                "content": [{ "type": "text", "text": "adjust" }]
+            }
+        ]
+    });
+    let updates = honk_wire::export::to_updates(&export, "s1");
+    assert_eq!(updates.len(), 2);
+    assert!(!honk_wire::is_steer_update(&updates[0]["params"]["update"]));
+    assert!(honk_wire::is_steer_update(&updates[1]["params"]["update"]));
+}

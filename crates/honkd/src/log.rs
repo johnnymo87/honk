@@ -127,7 +127,8 @@ fn stamp_frame(frame: &mut Value, epoch: u64, seq: u64, ts: Option<u64>) {
     if !meta.is_object() {
         *meta = serde_json::json!({});
     }
-    let honk_meta = match ts {
+    let effective_ts = ts.or_else(|| meta.pointer("/honk/ts").and_then(Value::as_u64));
+    let honk_meta = match effective_ts {
         Some(t) => serde_json::json!({ "epoch": epoch, "seq": seq, "ts": t }),
         None => serde_json::json!({ "epoch": epoch, "seq": seq }),
     };
@@ -810,6 +811,34 @@ mod tests {
                 .and_then(Value::as_u64)
                 .is_some(),
             "SessionLog::append must stamp unix ts"
+        );
+
+        // Rewriting via SessionLog::create (e.g. undo/redo/rebuild) must preserve
+        // existing ts on carried frames while leaving fresh export frames unstamped.
+        let preserved_ts = entries[0]
+            .pointer("/params/_meta/honk/ts")
+            .and_then(Value::as_u64)
+            .unwrap();
+        let p2 = d.path().join("s2.jsonl");
+        let log2 = SessionLog::create(
+            &p2,
+            5,
+            None,
+            vec![(None, chunk("m", "export")), (None, entries[0].clone())],
+        )
+        .unwrap();
+        assert!(
+            log2.entries[0]
+                .frame()
+                .pointer("/params/_meta/honk/ts")
+                .is_none()
+        );
+        assert_eq!(
+            log2.entries[1]
+                .frame()
+                .pointer("/params/_meta/honk/ts")
+                .and_then(Value::as_u64),
+            Some(preserved_ts)
         );
     }
 

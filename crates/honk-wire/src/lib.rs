@@ -204,6 +204,14 @@ pub fn frame_timestamp(frame: &Value) -> Option<i64> {
         .and_then(Value::as_i64)
 }
 
+/// Returns true if an update is a mid-turn steer message (`_meta.goose.steer == true`).
+pub fn is_steer_update(update: &Value) -> bool {
+    update
+        .pointer("/_meta/goose/steer")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Minimal transcript reducer (superseded by honk-transcript in M2).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Blocks {

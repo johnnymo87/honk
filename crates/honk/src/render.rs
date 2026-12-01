@@ -22,7 +22,12 @@ const MAX_ERROR_MSG_CHARS: usize = 120;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum RenderKey {
     Block(BlockKey),
-    TurnEnd(usize),
+    /// Primary turn-end marker keyed by the turn's starting user message id
+    /// (or `"_initial"` if assistant frames arrived before any user prompt).
+    TurnEnd(String),
+    /// Follow-up error marker when `_honk/turn_error` arrives after
+    /// `activeRunId: null` already emitted `TurnEnd(turn_id)`.
+    TurnError(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +41,8 @@ enum TurnEndKind {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TurnTracker {
+    turn_id: Option<String>,
+    turn_start_ts: Option<i64>,
     in_turn: bool,
     has_assistant_activity: bool,
     has_tool: bool,
@@ -55,6 +62,12 @@ impl TurnTracker {
         self.after_tool_thought = false;
     }
 
+    fn current_turn_id(&self) -> String {
+        self.turn_id
+            .clone()
+            .unwrap_or_else(|| "_initial".to_string())
+    }
+
     fn classify_non_error(&self) -> TurnEndKind {
         if self.after_tool_text {
             TurnEndKind::Text
@@ -67,9 +80,20 @@ impl TurnTracker {
         }
     }
 
-    fn start_turn(&mut self, ts: Option<i64>) {
+    fn start_turn(&mut self, turn_id: Option<&str>, ts: Option<i64>) {
         if !self.in_turn || self.ended {
             self.reset_activity();
+            self.turn_id = turn_id.map(str::to_string);
+            self.turn_start_ts = ts;
+        } else {
+            if self.turn_id.is_none()
+                && let Some(id) = turn_id
+            {
+                self.turn_id = Some(id.to_string());
+            }
+            if self.turn_start_ts.is_none() {
+                self.turn_start_ts = ts;
+            }
         }
         self.in_turn = true;
         self.ended = false;
@@ -188,6 +212,17 @@ fn format_turn_end_line(kind: &TurnEndKind, ts: Option<i64>) -> String {
     }
 }
 
+fn format_turn_error_addon_line(kind: &str, message: &str, ts: Option<i64>) -> String {
+    let prefix = ts_prefix(ts);
+    let compact = compact_error_message(message);
+    let k = if kind.is_empty() { "unknown" } else { kind };
+    if compact.is_empty() {
+        format!("{prefix}[turn error ({k})]\n")
+    } else {
+        format!("{prefix}[turn error ({k}): {compact}]\n")
+    }
+}
+
 fn format_user_line(text: &str, ts: Option<i64>) -> String {
     let prefix = ts_prefix(ts);
     if text.ends_with('\n') {
@@ -229,8 +264,6 @@ pub struct Renderer {
     at_line_start: bool,
     turn: TurnTracker,
     shadow_turn: TurnTracker,
-    turn_end_seq: usize,
-    shadow_turn_end_seq: usize,
 }
 
 impl Renderer {
@@ -258,8 +291,6 @@ impl Renderer {
             at_line_start: true,
             turn: TurnTracker::default(),
             shadow_turn: TurnTracker::default(),
-            turn_end_seq: 0,
-            shadow_turn_end_seq: 0,
         }
     }
 
@@ -301,31 +332,51 @@ impl Renderer {
         self.resets
     }
 
-    fn emit_turn_end<W: Write>(
+    fn emit_marker<W: Write>(
         &mut self,
-        kind: TurnEndKind,
-        ts: Option<i64>,
+        key: RenderKey,
+        line: String,
         out: &mut W,
     ) -> io::Result<()> {
         if self.text_only {
             return Ok(());
         }
-        let line = format_turn_end_line(&kind, ts);
         if self.is_resetting {
-            let key = RenderKey::TurnEnd(self.shadow_turn_end_seq);
-            self.shadow_turn_end_seq += 1;
-            self.shadow_order.push(key.clone());
+            if !self.shadow_order.contains(&key) {
+                self.shadow_order.push(key.clone());
+            }
             self.shadow.insert(key, line);
         } else {
             self.close_user_line(out)?;
             self.ensure_newline(out)?;
             self.write_bytes(out, line.as_bytes())?;
             out.flush()?;
-            let key = RenderKey::TurnEnd(self.turn_end_seq);
-            self.turn_end_seq += 1;
             self.printed.insert(key, line);
         }
         Ok(())
+    }
+
+    fn emit_turn_end<W: Write>(
+        &mut self,
+        turn_id: String,
+        kind: TurnEndKind,
+        ts: Option<i64>,
+        out: &mut W,
+    ) -> io::Result<()> {
+        let line = format_turn_end_line(&kind, ts);
+        self.emit_marker(RenderKey::TurnEnd(turn_id), line, out)
+    }
+
+    fn emit_turn_error_addon<W: Write>(
+        &mut self,
+        turn_id: String,
+        kind: &str,
+        message: &str,
+        ts: Option<i64>,
+        out: &mut W,
+    ) -> io::Result<()> {
+        let line = format_turn_error_addon_line(kind, message, ts);
+        self.emit_marker(RenderKey::TurnError(turn_id), line, out)
     }
 
     fn active_tracker_mut(&mut self) -> &mut TurnTracker {
@@ -353,34 +404,47 @@ impl Renderer {
         let to_emit = {
             let tracker = self.active_tracker_mut();
             tracker.run_active = false;
-            if let Some(err) = last_error
-                && !tracker.error_emitted_for_last_turn
-            {
-                let kind = err
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string();
-                let message = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let ts = err.get("at").and_then(Value::as_i64).or(tracker.last_ts);
-                tracker.mark_ended(true);
-                Some((TurnEndKind::Error { kind, message }, ts))
-            } else if tracker.in_turn && !tracker.ended {
-                let kind = tracker.classify_non_error();
-                let ts = tracker.last_ts;
-                tracker.mark_ended(false);
-                Some((kind, ts))
+            if tracker.in_turn && !tracker.ended {
+                let tid = tracker.current_turn_id();
+                // Only attribute lastError to this turn if no error was emitted yet
+                // and lastError.at is not older than the turn's start timestamp
+                // (1s slack for clock/rounding skew).
+                let matching_error = last_error.filter(|err| {
+                    if tracker.error_emitted_for_last_turn {
+                        return false;
+                    }
+                    match (err.get("at").and_then(Value::as_i64), tracker.turn_start_ts) {
+                        (Some(err_at), Some(start_ts)) => err_at + 1 >= start_ts,
+                        _ => true,
+                    }
+                });
+                if let Some(err) = matching_error {
+                    let kind = err
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let message = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let ts = err.get("at").and_then(Value::as_i64).or(tracker.last_ts);
+                    tracker.mark_ended(true);
+                    Some((tid, TurnEndKind::Error { kind, message }, ts))
+                } else {
+                    let kind = tracker.classify_non_error();
+                    let ts = tracker.last_ts;
+                    tracker.mark_ended(false);
+                    Some((tid, kind, ts))
+                }
             } else {
                 None
             }
         };
 
-        if let Some((kind, ts)) = to_emit {
-            self.emit_turn_end(kind, ts, out)?;
+        if let Some((tid, kind, ts)) = to_emit {
+            self.emit_turn_end(tid, kind, ts, out)?;
         }
         Ok(())
     }
@@ -403,7 +467,6 @@ impl Renderer {
                 self.open_user_id = None;
                 self.rebuild_marker_printed = false;
                 self.shadow_turn = TurnTracker::default();
-                self.shadow_turn_end_seq = 0;
                 Ok(())
             }
             Some(honk_wire::method::REPLAY_DONE) => {
@@ -445,6 +508,16 @@ impl Renderer {
                                     }
                                 }
                                 self.printed.insert(key.clone(), shadow_str.to_string());
+                            } else if let RenderKey::TurnEnd(tid) = key
+                                && self
+                                    .printed
+                                    .contains_key(&RenderKey::TurnError(tid.clone()))
+                                && shadow_body.starts_with("[turn end: error")
+                            {
+                                // Live stream emitted [turn end: <kind>] + [turn error (...)]
+                                // (real goose order: activeRunId:null then _honk/turn_error);
+                                // export replay collapsed them into [turn end: error (...)].
+                                // Both turn-end and error were already printed — no rebuild.
                             } else {
                                 if !self.text_only && !self.rebuild_marker_printed {
                                     self.write_bytes(out, b"\n[honk: transcript rebuilt]\n")?;
@@ -465,8 +538,6 @@ impl Renderer {
                 self.shadow_user_raw.clear();
                 self.shadow_user_timestamps.clear();
                 self.turn = std::mem::take(&mut self.shadow_turn);
-                self.turn_end_seq = self.shadow_turn_end_seq;
-                self.shadow_turn_end_seq = 0;
                 Ok(())
             }
             Some(honk_wire::method::TURN_ERROR) => {
@@ -484,14 +555,40 @@ impl Renderer {
                     .unwrap_or("")
                     .to_string();
                 let ts = honk_wire::frame_timestamp(frame);
-                let effective_ts = {
+                enum ErrorAction {
+                    Primary(String, Option<i64>),
+                    Addon(String, Option<i64>),
+                    Skip,
+                }
+                let action = {
                     let tracker = self.active_tracker_mut();
                     let t = ts.or(tracker.last_ts);
+                    let tid = tracker.current_turn_id();
                     tracker.run_active = false;
-                    tracker.mark_ended(true);
-                    t
+                    if tracker.error_emitted_for_last_turn {
+                        ErrorAction::Skip
+                    } else if tracker.ended {
+                        tracker.error_emitted_for_last_turn = true;
+                        ErrorAction::Addon(tid, t)
+                    } else {
+                        tracker.mark_ended(true);
+                        ErrorAction::Primary(tid, t)
+                    }
                 };
-                self.emit_turn_end(TurnEndKind::Error { kind, message }, effective_ts, out)?;
+                match action {
+                    ErrorAction::Primary(tid, effective_ts) => {
+                        self.emit_turn_end(
+                            tid,
+                            TurnEndKind::Error { kind, message },
+                            effective_ts,
+                            out,
+                        )?;
+                    }
+                    ErrorAction::Addon(tid, effective_ts) => {
+                        self.emit_turn_error_addon(tid, &kind, &message, effective_ts, out)?;
+                    }
+                    ErrorAction::Skip => {}
+                }
                 Ok(())
             }
             Some("session/update") => {
@@ -505,7 +602,7 @@ impl Renderer {
                     match rs {
                         Some(_run_id) => {
                             let tracker = self.active_tracker_mut();
-                            tracker.start_turn(frame_ts);
+                            tracker.start_turn(None, frame_ts);
                             tracker.run_active = true;
                         }
                         None => {
@@ -516,16 +613,17 @@ impl Renderer {
                                     tracker.last_ts = Some(t);
                                 }
                                 if tracker.in_turn && !tracker.ended {
+                                    let tid = tracker.current_turn_id();
                                     let kind = tracker.classify_non_error();
                                     let ts = frame_ts.or(tracker.last_ts);
                                     tracker.mark_ended(false);
-                                    Some((kind, ts))
+                                    Some((tid, kind, ts))
                                 } else {
                                     None
                                 }
                             };
-                            if let Some((kind, ts)) = to_emit {
-                                self.emit_turn_end(kind, ts, out)?;
+                            if let Some((tid, kind, ts)) = to_emit {
+                                self.emit_turn_end(tid, kind, ts, out)?;
                             }
                         }
                     }
@@ -540,30 +638,36 @@ impl Renderer {
                 // turn is still classified as thinking-only when --thoughts is false.
                 if !self.text_only {
                     match &key {
-                        BlockKey::User(_) => {
-                            let implicit_end = {
-                                let tracker = self.active_tracker_mut();
-                                if tracker.has_assistant_activity
-                                    && !tracker.ended
-                                    && !tracker.run_active
-                                {
-                                    let kind = tracker.classify_non_error();
-                                    let ts = tracker.last_ts;
-                                    tracker.mark_ended(false);
-                                    Some((kind, ts))
-                                } else {
-                                    None
+                        BlockKey::User(id) => {
+                            let is_steer = honk_wire::is_steer_update(u);
+                            if !is_steer {
+                                let implicit_end = {
+                                    let tracker = self.active_tracker_mut();
+                                    if tracker.run_active {
+                                        // Mid-run user chunk (live steer): do not split the turn.
+                                        None
+                                    } else if tracker.has_assistant_activity && !tracker.ended {
+                                        let tid = tracker.current_turn_id();
+                                        let kind = tracker.classify_non_error();
+                                        let ts = tracker.last_ts;
+                                        tracker.mark_ended(false);
+                                        Some((tid, kind, ts))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some((tid, kind, ts)) = implicit_end {
+                                    self.emit_turn_end(tid, kind, ts, out)?;
                                 }
-                            };
-                            if let Some((kind, ts)) = implicit_end {
-                                self.emit_turn_end(kind, ts, out)?;
+                                let tracker = self.active_tracker_mut();
+                                if !tracker.run_active {
+                                    tracker.start_turn(Some(id), frame_ts);
+                                }
                             }
-                            let tracker = self.active_tracker_mut();
-                            tracker.start_turn(frame_ts);
                         }
                         BlockKey::Text(_) => {
                             let tracker = self.active_tracker_mut();
-                            tracker.start_turn(frame_ts);
+                            tracker.start_turn(None, frame_ts);
                             tracker.has_assistant_activity = true;
                             if honk_wire::text_of(u).is_some_and(|t| !t.trim().is_empty()) {
                                 tracker.after_tool_text = true;
@@ -571,7 +675,7 @@ impl Renderer {
                         }
                         BlockKey::Thought(_) => {
                             let tracker = self.active_tracker_mut();
-                            tracker.start_turn(frame_ts);
+                            tracker.start_turn(None, frame_ts);
                             tracker.has_assistant_activity = true;
                             if honk_wire::text_of(u).is_some_and(|t| !t.trim().is_empty()) {
                                 tracker.after_tool_thought = true;
@@ -579,7 +683,7 @@ impl Renderer {
                         }
                         BlockKey::Tool(_) => {
                             let tracker = self.active_tracker_mut();
-                            tracker.start_turn(frame_ts);
+                            tracker.start_turn(None, frame_ts);
                             tracker.has_assistant_activity = true;
                             tracker.has_tool = true;
                             tracker.after_tool_text = false;
@@ -1480,5 +1584,250 @@ mod tests {
             "reset replay must not duplicate output or rebuild marker"
         );
         assert_eq!(after.matches("[turn end: text]").count(), 1);
+    }
+
+    #[test]
+    fn test_null_before_turn_error_emits_addon_and_survives_reset() {
+        let mut r = Renderer::new(false, false);
+        let mut out = Vec::new();
+        let t = 1_796_073_780;
+
+        // Real goose order: activeRunId: null arrives BEFORE _honk/turn_error.
+        r.handle_frame(&with_honk_ts(make_user_frame("u1", "run"), t), &mut out)
+            .unwrap();
+        r.handle_frame(&make_run_state_frame(Some("r1"), Some(t)), &mut out)
+            .unwrap();
+        r.handle_frame(
+            &with_created(make_tool_call_frame("tc1", "shell · ls"), t + 1),
+            &mut out,
+        )
+        .unwrap();
+        r.handle_frame(&make_tool_update_frame("tc1", "completed"), &mut out)
+            .unwrap();
+        r.handle_frame(&make_run_state_frame(None, Some(t + 2)), &mut out)
+            .unwrap();
+        r.handle_frame(
+            &make_turn_error_frame("network", "connection reset", t + 2),
+            &mut out,
+        )
+        .unwrap();
+
+        let live = String::from_utf8(out.clone()).unwrap();
+        assert_eq!(
+            live,
+            "[2026-11-30 21:23:00Z] > run\n\
+             [2026-11-30 21:23:01Z] ▸ shell · ls ✓\n\
+             [2026-11-30 21:23:02Z] [turn end: tool-only]\n\
+             [2026-11-30 21:23:02Z] [turn error (network): connection reset]\n"
+        );
+        assert_eq!(
+            live.matches("[turn end:").count(),
+            1,
+            "must not emit two [turn end: ...] lines"
+        );
+
+        // Export rebuild reset after the failed turn (no activeRunId, no _honk/turn_error,
+        // only replay_done.lastError): must NOT print [honk: transcript rebuilt] or duplicate.
+        r.handle_frame(&make_reset_frame(), &mut out).unwrap();
+        r.handle_frame(&with_created(make_user_frame("u1", "run"), t), &mut out)
+            .unwrap();
+        r.handle_frame(
+            &with_created(make_tool_call_frame("tc1", "shell · ls"), t + 1),
+            &mut out,
+        )
+        .unwrap();
+        r.handle_frame(&make_tool_update_frame("tc1", "completed"), &mut out)
+            .unwrap();
+        r.handle_frame(
+            &make_replay_done_with_state(
+                false,
+                json!({ "kind": "network", "message": "connection reset", "at": t + 2 }),
+            ),
+            &mut out,
+        )
+        .unwrap();
+
+        let after_reset = String::from_utf8(out).unwrap();
+        assert_eq!(
+            after_reset, live,
+            "export rebuild after failed turn must not emit rebuild marker or duplicates"
+        );
+    }
+
+    #[test]
+    fn test_steered_turn_survives_export_reset_without_splitting() {
+        let mut r = Renderer::new(false, false);
+        let mut out = Vec::new();
+        let t = 1_796_073_780;
+
+        // Live turn with a mid-run steer
+        r.handle_frame(&with_honk_ts(make_user_frame("u1", "start"), t), &mut out)
+            .unwrap();
+        r.handle_frame(&make_run_state_frame(Some("r1"), Some(t)), &mut out)
+            .unwrap();
+        r.handle_frame(
+            &with_created(make_tool_call_frame("tc1", "shell · step1"), t + 1),
+            &mut out,
+        )
+        .unwrap();
+        r.handle_frame(&make_tool_update_frame("tc1", "completed"), &mut out)
+            .unwrap();
+        // Steer arrives while run_active is true
+        r.handle_frame(
+            &with_honk_ts(make_user_frame("u_steer", "adjust"), t + 2),
+            &mut out,
+        )
+        .unwrap();
+        r.handle_frame(
+            &with_created(make_text_frame("m1", "done"), t + 3),
+            &mut out,
+        )
+        .unwrap();
+        r.handle_frame(&make_run_state_frame(None, Some(t + 4)), &mut out)
+            .unwrap();
+
+        let live = String::from_utf8(out.clone()).unwrap();
+        assert_eq!(live.matches("[turn end:").count(), 1);
+        assert!(live.ends_with("[2026-11-30 21:23:04Z] [turn end: text]\n"));
+
+        // Reset + export replay where steer carries _meta.goose.steer = true
+        let mut steer_export = with_created(make_user_frame("u_steer", "adjust"), t + 2);
+        steer_export["params"]["update"]["_meta"]["goose"]["steer"] = json!(true);
+
+        r.handle_frame(&make_reset_frame(), &mut out).unwrap();
+        r.handle_frame(&with_created(make_user_frame("u1", "start"), t), &mut out)
+            .unwrap();
+        r.handle_frame(
+            &with_created(make_tool_call_frame("tc1", "shell · step1"), t + 1),
+            &mut out,
+        )
+        .unwrap();
+        r.handle_frame(&make_tool_update_frame("tc1", "completed"), &mut out)
+            .unwrap();
+        r.handle_frame(&steer_export, &mut out).unwrap();
+        r.handle_frame(
+            &with_created(make_text_frame("m1", "done"), t + 3),
+            &mut out,
+        )
+        .unwrap();
+        r.handle_frame(&make_replay_done_with_state(false, Value::Null), &mut out)
+            .unwrap();
+
+        let after_reset = String::from_utf8(out).unwrap();
+        assert_eq!(
+            after_reset, live,
+            "export rebuild of steered turn must not split turn or emit rebuild marker"
+        );
+    }
+
+    #[test]
+    fn test_attach_between_prompt_and_active_run_does_not_emit_empty_turn_end() {
+        let mut r = Renderer::new(false, false);
+        let mut out = Vec::new();
+        let t = 1_796_073_780;
+
+        // Prompt echoed, honkd reports running: true (inflight) before activeRunId arrives
+        r.handle_frame(&with_honk_ts(make_user_frame("u1", "go"), t), &mut out)
+            .unwrap();
+        r.handle_frame(&make_replay_done_with_state(true, Value::Null), &mut out)
+            .unwrap();
+
+        let mid = String::from_utf8(out.clone()).unwrap();
+        assert!(
+            !mid.contains("[turn end:"),
+            "inflight prompt before activeRunId must not emit [turn end: empty]: {mid}"
+        );
+
+        // Now run starts and finishes cleanly
+        r.handle_frame(&make_run_state_frame(Some("r1"), Some(t + 1)), &mut out)
+            .unwrap();
+        r.handle_frame(&with_created(make_text_frame("m1", "ok"), t + 2), &mut out)
+            .unwrap();
+        r.handle_frame(&make_run_state_frame(None, Some(t + 3)), &mut out)
+            .unwrap();
+
+        let done = String::from_utf8(out).unwrap();
+        assert_eq!(done.matches("[turn end:").count(), 1);
+        assert!(done.ends_with("[2026-11-30 21:23:03Z] [turn end: text]\n"));
+    }
+
+    #[test]
+    fn test_stale_last_error_not_attributed_to_later_turn() {
+        let mut r = Renderer::new(false, false);
+        let mut out = Vec::new();
+        let t = 1_796_073_780;
+
+        // Turn A failed at t+2
+        r.handle_frame(&with_honk_ts(make_user_frame("u1", "turn A"), t), &mut out)
+            .unwrap();
+        r.handle_frame(&make_run_state_frame(Some("r1"), Some(t)), &mut out)
+            .unwrap();
+        r.handle_frame(
+            &make_turn_error_frame("network", "old failure", t + 2),
+            &mut out,
+        )
+        .unwrap();
+
+        // Turn B ran later (t+100) and ended cleanly via activeRunId: null,
+        // while honkd still returned Turn A's stale lastError on replay_done.
+        r.handle_frame(
+            &with_honk_ts(make_user_frame("u2", "turn B"), t + 100),
+            &mut out,
+        )
+        .unwrap();
+        r.handle_frame(&make_run_state_frame(Some("r2"), Some(t + 100)), &mut out)
+            .unwrap();
+        r.handle_frame(
+            &with_created(make_text_frame("m2", "fine"), t + 101),
+            &mut out,
+        )
+        .unwrap();
+        r.handle_frame(&make_run_state_frame(None, Some(t + 102)), &mut out)
+            .unwrap();
+        r.handle_frame(
+            &make_replay_done_with_state(
+                false,
+                json!({ "kind": "network", "message": "old failure", "at": t + 2 }),
+            ),
+            &mut out,
+        )
+        .unwrap();
+
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(
+            s.matches("old failure").count(),
+            1,
+            "stale lastError must not be re-emitted on Turn B: {s}"
+        );
+        assert!(s.ends_with("[2026-11-30 21:24:42Z] [turn end: text]\n"));
+
+        // Also test export-rebuilt case (no activeRunId frames) where Turn B started at t+100
+        // and stale lastError.at is t+2 (< t+100).
+        let mut r2 = Renderer::new(false, false);
+        let mut out2 = Vec::new();
+        r2.handle_frame(
+            &with_created(make_user_frame("u2", "turn B"), t + 100),
+            &mut out2,
+        )
+        .unwrap();
+        r2.handle_frame(
+            &with_created(make_text_frame("m2", "fine"), t + 101),
+            &mut out2,
+        )
+        .unwrap();
+        r2.handle_frame(
+            &make_replay_done_with_state(
+                false,
+                json!({ "kind": "network", "message": "old failure", "at": t + 2 }),
+            ),
+            &mut out2,
+        )
+        .unwrap();
+        let s2 = String::from_utf8(out2).unwrap();
+        assert!(
+            !s2.contains("old failure"),
+            "stale lastError older than turn start must not be pinned on Turn B: {s2}"
+        );
+        assert!(s2.ends_with("[turn end: text]\n"));
     }
 }
