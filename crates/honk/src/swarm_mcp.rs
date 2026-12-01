@@ -2123,7 +2123,7 @@ fn get_tools(self_grant: bool) -> Value {
         }),
         json!({
             "name": "swarm_launch",
-            "description": "Start a FRESH session on another machine via the pigeon daemon. The launched session is an opencode session and is told to report back to this session with swarm_send. Off unless this machine's daemon has PIGEON_REMOTE_LAUNCH_SEND=1 (errors with launch_send_disabled); target must list this machine in PIGEON_REMOTE_LAUNCH_FROM. Call ONCE per launch; the result arrives as a launch.result swarm message. 'pending' means do not call again; a pool restart on the target machine kills the launched session.",
+            "description": "Start a FRESH goose session (gse_) on another machine via the pigeon daemon. It is told to report back to this session with swarm_send; write the prompt in goose terms (delegate, shell, load_skill). Off unless this machine's daemon has PIGEON_REMOTE_LAUNCH_SEND=1 (errors with launch_send_disabled); target must list this machine in PIGEON_REMOTE_LAUNCH_FROM. Call ONCE per launch; the result arrives as a launch.result swarm message. 'pending' means do not call again; restarting goose-serve on the target machine can cut the launched session's turn.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

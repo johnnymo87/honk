@@ -173,8 +173,16 @@ async fn test_tools_list_probe_204() {
         "launch must mention once: {launch_desc}"
     );
     assert!(
-        launch_desc.contains("opencode session"),
-        "launch must mention opencode session: {launch_desc}"
+        launch_desc.contains("goose session (gse_)"),
+        "launch must mention goose session (gse_): {launch_desc}"
+    );
+    assert!(
+        !launch_desc.contains("opencode"),
+        "launch must not claim opencode: {launch_desc}"
+    );
+    assert!(
+        !launch_desc.contains("pool restart"),
+        "launch must not mention opencode serve pool restart: {launch_desc}"
     );
     assert!(
         !launch_desc.contains("cross-device-deployment"),
