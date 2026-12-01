@@ -315,10 +315,10 @@ async fn recipe_session_does_not_offer_self_compact() {
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
-    assert_eq!(
-        tool_names,
-        vec!["recipe__final_output"],
-        "recipe session with response schema should list exactly [recipe__final_output]"
+    // Upstream goose #13639 (v1.61.0+) renamed recipe__final_output -> final_output.
+    assert!(
+        tool_names == vec!["final_output"] || tool_names == vec!["recipe__final_output"],
+        "recipe session with response schema should list only final_output (or recipe__final_output on <=1.60), got: {tool_names:?}"
     );
 }
 
