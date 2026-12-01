@@ -4458,4 +4458,138 @@ mod tests {
             terminal.draw(|f| app.draw(f)).unwrap();
         }
     }
+
+    #[test]
+    fn test_wide_markdown_table_fits_transcript_width_without_wrapping_borders() {
+        let (cmd_tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_table_wrap", cmd_tx);
+        let md = "\
+| Source | Current storage | Search gap today |
+|---|---|---|
+| **Zvi (*Don't Worry About the Vase*)** | `/persist/my-podcasts/zvi-cache/` — RSS split into one `.md` per `<h4>` section for roundups + full essays | **Pruned after 180 days** (`consumer.py:242`); RSS-only (no historical backfill). |
+| **Astral Codex Ten (ACX)** | Not in `my-podcasts` — currently only in `~/Code/Substack2Markdown/posts/astralcodexten/` on your Mac (1,403 posts) | Manual local scrape |
+";
+        app.handle_ui_event(assistant_chunk_event("m_table", md));
+
+        // Terminal 64x30 -> transcript_area.width is 60 (2-col horizontal margins).
+        let (rows, _) = render_rows(&mut app, 64, 30);
+        let status_idx = rows
+            .iter()
+            .rposition(|r| r.contains("INSERT") || r.contains("NORMAL"))
+            .expect("status bar row");
+        let transcript_rows: Vec<&str> = rows[..status_idx]
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .collect();
+
+        assert!(
+            !transcript_rows.is_empty(),
+            "expected rendered table rows, got empty transcript"
+        );
+        let top = transcript_rows[0];
+        assert!(
+            top.starts_with('┌') && top.ends_with('┐'),
+            "top border wrapped across lines:\n{}",
+            transcript_rows.join("\n")
+        );
+        let bottom = *transcript_rows.last().unwrap();
+        assert!(
+            bottom.starts_with('└') && bottom.ends_with('┘'),
+            "bottom border wrapped across lines:\n{}",
+            transcript_rows.join("\n")
+        );
+        for (i, row) in transcript_rows[1..transcript_rows.len() - 1]
+            .iter()
+            .enumerate()
+        {
+            let is_sep = row.starts_with('├') && row.ends_with('┤');
+            let is_cell_row =
+                row.starts_with('│') && row.ends_with('│') && row.matches('│').count() == 4;
+            assert!(
+                is_sep || is_cell_row,
+                "row {} has broken/wrapped border: {:?}\nfull table:\n{}",
+                i + 1,
+                row,
+                transcript_rows.join("\n")
+            );
+        }
+        let all = transcript_rows.join(" ");
+        assert!(all.contains("Zvi"), "missing Zvi in {all}");
+        assert!(all.contains("180"), "missing 180 in {all}");
+        assert!(all.contains("ACX"), "missing ACX in {all}");
+        assert!(all.contains("Manual"), "missing Manual in {all}");
+    }
+
+    #[test]
+    fn test_markdown_table_relayouts_on_resize_and_degenerate_width() {
+        let (cmd_tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_table_resize", cmd_tx);
+        let md = "\
+| Source | Current storage | Search gap today |
+|---|---|---|
+| **Zvi** | `/persist/my-podcasts/zvi-cache/` with long description | **Pruned after 180 days** |
+| **ACX** | Local Mac archive | Manual local scrape |
+";
+        app.handle_ui_event(assistant_chunk_event("m_resize", md));
+
+        let extract_transcript = |rows: &[String]| -> Vec<String> {
+            let status_idx = rows
+                .iter()
+                .rposition(|r| r.contains("INSERT") || r.contains("NORMAL"))
+                .expect("status bar row");
+            rows[..status_idx]
+                .iter()
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .collect()
+        };
+
+        // 1. Narrow boxed width (terminal 44 -> transcript 40).
+        let (rows_narrow, _) = render_rows(&mut app, 44, 30);
+        let t_narrow = extract_transcript(&rows_narrow);
+        assert!(
+            t_narrow[0].starts_with('┌') && t_narrow[0].ends_with('┐'),
+            "narrow top border broken:\n{}",
+            t_narrow.join("\n")
+        );
+        let narrow_height = t_narrow.len();
+
+        // 2. Wider width (terminal 124 -> transcript 120): should re-layout with fewer wrapped rows.
+        let (rows_wide, _) = render_rows(&mut app, 124, 30);
+        let t_wide = extract_transcript(&rows_wide);
+        assert!(
+            t_wide[0].starts_with('┌') && t_wide[0].ends_with('┐'),
+            "wide top border broken:\n{}",
+            t_wide.join("\n")
+        );
+        assert!(
+            t_wide.len() < narrow_height,
+            "expected wider terminal ({} rows) to wrap less than narrow ({} rows)",
+            t_wide.len(),
+            narrow_height
+        );
+
+        // 3. Degenerate narrow width (terminal 20 -> transcript 16; 3 cols need >= 22):
+        // falls back to non-boxed list with no broken box borders.
+        let (rows_tiny, _) = render_rows(&mut app, 20, 40);
+        let t_tiny = extract_transcript(&rows_tiny);
+        let tiny_joined = t_tiny.join("\n");
+        assert!(
+            !tiny_joined.contains('┌') && !tiny_joined.contains('│') && !tiny_joined.contains('└'),
+            "expected non-boxed fallback at transcript width 16:\n{tiny_joined}"
+        );
+        assert!(tiny_joined.contains("Zvi"), "missing Zvi:\n{tiny_joined}");
+        assert!(tiny_joined.contains("ACX"), "missing ACX:\n{tiny_joined}");
+
+        // 4. Resize back to boxed width (terminal 44 -> transcript 40): restores boxed layout.
+        let (rows_back, _) = render_rows(&mut app, 44, 30);
+        let t_back = extract_transcript(&rows_back);
+        assert!(
+            t_back[0].starts_with('┌') && t_back[0].ends_with('┐'),
+            "restored top border broken:\n{}",
+            t_back.join("\n")
+        );
+        assert_eq!(t_back.len(), narrow_height);
+    }
 }

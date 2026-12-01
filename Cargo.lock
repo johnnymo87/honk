@@ -946,6 +946,7 @@ dependencies = [
  "honk-wire",
  "indexmap",
  "libc",
+ "pulldown-cmark",
  "ratatui",
  "reqwest",
  "serde",
