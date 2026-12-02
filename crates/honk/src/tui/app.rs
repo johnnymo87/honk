@@ -977,7 +977,6 @@ impl App {
         };
         self.set_composer_text(&combined);
         self.composer.cursor = cursor;
-        composer::clamp_cursor(&mut self.composer);
         self.composer.mode = mode;
         self.composer_scroll = scroll;
     }
@@ -4100,6 +4099,47 @@ mod tests {
         assert_eq!(comp[10].trim(), "replacement", "{comp:#?}");
         assert_eq!(cursor, Position::new(2 + 11, (top + 10) as u16));
         assert!(app.get_composer_text().ends_with("\nreplacement"));
+    }
+
+    #[test]
+    fn test_visual_line_paste_empty_clipboard_over_tail_keeps_cursor_in_bounds() {
+        let (cmd_tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_vgp", cmd_tx);
+
+        // Fresh session: edtui's internal clipboard is empty.
+        let quote = (0..6)
+            .map(|i| format!("> line {i}: {}", "x".repeat(60)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.set_composer_text(&quote);
+        app.composer.cursor = edtui::Index2::new(0, 0);
+        app.composer.mode = EditorMode::Normal;
+        app.composer_scroll = 0;
+        app.composer_maximized = true;
+        let _ = render_rows(&mut app, 44, 24);
+
+        // Move to logical line 3, Visual-Line select to end (V G), paste (p) with empty clipboard.
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Char('j')));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT));
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        app.handle_key(key(KeyCode::Char('p')));
+
+        assert_eq!(app.composer.lines.len(), 3);
+        assert_eq!(
+            app.composer.cursor.row, 2,
+            "cursor must clamp to the last remaining line after empty VGp, not stay OOB at lines.len()"
+        );
+
+        let (rows, cursor) = render_rows(&mut app, 44, 24);
+        let (top, comp) = composer_rows(&rows, "NORMAL");
+        // Line 2 starts at visual row 4 (2 lines * 2 visual rows each).
+        assert_eq!(
+            cursor,
+            Position::new(2, (top + 4) as u16),
+            "cursor should sit on line 2 (visual row 4): {comp:#?}"
+        );
     }
 
     #[test]
