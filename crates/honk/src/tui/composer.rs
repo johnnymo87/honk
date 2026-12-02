@@ -75,6 +75,12 @@ impl Rendered {
     pub fn new(state: &mut EditorState, width: u16) -> Self {
         let width = width.max(1);
         let content_rows = visual_rows(state, width as usize);
+        // Keep edtui's internal viewport at row 0 whenever the full content fits in our
+        // off-screen buffer; otherwise a stale offset (e.g. from PageDown or shrinking
+        // from >= MAX_RENDER_ROWS) hides lines above the cursor.
+        if content_rows < MAX_RENDER_ROWS {
+            state.set_viewport_offset(0, 0);
+        }
         // +1 leaves room for a cursor placed after an exactly full last row.
         let height = (content_rows + 1).min(MAX_RENDER_ROWS) as u16;
         let area = Rect::new(0, 0, width, height);
@@ -156,6 +162,31 @@ pub fn paste(state: &mut EditorState, handler: &edtui::EditorEventHandler, text:
         }
     } else {
         handler.on_paste_event(text, state);
+        clamp_cursor(state);
+    }
+}
+
+/// Workaround for a remaining upstream edtui 0.11.10 bug in `PasteOverSelection`
+/// (`src/actions/cpaste.rs`): after `delete_selection` clamps the cursor, it
+/// unconditionally resets `state.cursor.row = selection.start().row` before calling
+/// `insert_str`. Pasting empty text over a trailing visual-line selection (`Vp` with an
+/// empty internal clipboard, or an empty bracketed paste in Visual mode) makes
+/// `insert_str` a no-op and leaves `cursor.row == lines.len()` out of bounds.
+/// (`VGd` and `VGc` were fixed upstream in preiter93/edtui#82 / v0.11.10.)
+pub fn clamp_cursor(state: &mut EditorState) {
+    if state.lines.is_empty() {
+        state.cursor = edtui::Index2::new(0, 0);
+        return;
+    }
+    if state.cursor.row >= state.lines.len() {
+        state.cursor.row = state.lines.len() - 1;
+        let len = state.lines.len_col(state.cursor.row).unwrap_or(0);
+        let max_col = if state.mode == EditorMode::Normal {
+            len.saturating_sub(1)
+        } else {
+            len
+        };
+        state.cursor.col = state.cursor.col.min(max_col);
     }
 }
 
@@ -215,5 +246,37 @@ mod tests {
         assert_eq!(r.cursor, Position::new(0, 1));
         assert_eq!(r.rows, 2);
         assert_eq!(r.height(), 2);
+    }
+
+    #[test]
+    fn clamp_cursor_handles_empty_and_oob_row() {
+        // Empty buffer resets to (0, 0).
+        let mut empty = EditorState::new(edtui::Lines::from(""));
+        empty.cursor = edtui::Index2::new(3, 5);
+        clamp_cursor(&mut empty);
+        assert_eq!(empty.cursor, edtui::Index2::new(0, 0));
+
+        // OOB row clamps to last row and clamps column.
+        let mut normal = EditorState::new(edtui::Lines::from("ab\ncd"));
+        normal.mode = EditorMode::Normal;
+        normal.cursor = edtui::Index2::new(2, 9);
+        clamp_cursor(&mut normal);
+        assert_eq!(normal.cursor, edtui::Index2::new(1, 1));
+        assert_eq!(normal.lines.len(), 2);
+    }
+
+    #[test]
+    fn rendered_resets_stale_edtui_viewport_offset() {
+        let mut state = EditorState::new(edtui::Lines::from("one\ntwo\nthree"));
+        state.mode = EditorMode::Normal;
+        state.cursor = edtui::Index2::new(2, 0);
+        state.set_viewport_offset(0, 2);
+        let r = Rendered::new(&mut state, 10);
+        assert_eq!(state.viewport_offset(), (0, 0));
+        assert_eq!(r.cursor, Position::new(0, 2));
+        let row = |y: u16| (0..10).map(|x| r.buf[(x, y)].symbol()).collect::<String>();
+        assert_eq!(row(0).trim_end(), "one");
+        assert_eq!(row(1).trim_end(), "two");
+        assert_eq!(row(2).trim_end(), "three");
     }
 }
