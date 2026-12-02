@@ -668,7 +668,6 @@ impl App {
             }
             Action::Edtui(key) => {
                 self.event_handler.on_key_event(key, &mut self.composer);
-                composer::clamp_cursor(&mut self.composer);
                 if !composer_empty && self.is_composer_empty() {
                     self.composer_maximized = false;
                 }
@@ -977,7 +976,6 @@ impl App {
         };
         self.set_composer_text(&combined);
         self.composer.cursor = cursor;
-        composer::clamp_cursor(&mut self.composer);
         self.composer.mode = mode;
         self.composer_scroll = scroll;
     }
