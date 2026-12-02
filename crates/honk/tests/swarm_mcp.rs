@@ -730,6 +730,139 @@ async fn test_swarm_send_surfaces_pigeon_409() {
     let _ = server_handle.await;
 }
 
+async fn run_swarm_send_with_response(send_response: Value) -> Value {
+    let p = StubPigeon::start(Behaviour {
+        swarm_mailbox: (
+            StatusCode::OK,
+            json!({"ok": true, "session_id": "gse_sender1", "backend_session_id": "20261020_owner"}),
+        ),
+        swarm_send: (StatusCode::ACCEPTED, send_response),
+        pull_pending: (
+            StatusCode::OK,
+            json!({"ok": true, "session_id": "gse_sender1", "pending": 0, "by_source": {"swarm": 0}}),
+        ),
+        ..Behaviour::default()
+    })
+    .await;
+
+    let (server_io, client_io) = duplex(4096);
+    let (server_rx, server_tx) = tokio::io::split(server_io);
+    let (client_rx, mut client_tx) = tokio::io::split(client_io);
+    let mut client_rx = BufReader::new(client_rx);
+
+    let config = SwarmMcpServerConfig {
+        session: "20261020_owner".into(),
+        pigeon_url: p.url.clone(),
+        pigeon_token_file: None,
+        honk_url: "http://127.0.0.1:4280/acp".into(),
+        honk_secret_file: None,
+    };
+
+    let server_handle = tokio::spawn(run_server(config, BufReader::new(server_rx), server_tx));
+
+    let resp = send_recv(
+        &mut client_tx,
+        &mut client_rx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "swarm_send",
+                "arguments": {
+                    "to": "gse_target",
+                    "message": "status check"
+                },
+                "_meta": {
+                    "agent-session-id": "20261020_owner"
+                }
+            }
+        }),
+    )
+    .await;
+
+    drop(client_tx);
+    drop(client_rx);
+    let _ = server_handle.await;
+    resp
+}
+
+#[tokio::test]
+async fn test_swarm_send_queue_status_queued() {
+    let resp = run_swarm_send_with_response(json!({
+        "accepted": true,
+        "msg_id": "msg_q1",
+        "queue": {
+            "status": "queued",
+            "depth": 4,
+            "oldest_age_ms": 1_842_000,
+            "oldest_queued_at": 1_764_610_000_000i64,
+            "extra_future_field": "ignored"
+        }
+    }))
+    .await;
+
+    assert_ne!(resp["result"]["isError"], true);
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        text,
+        "Queued msg_q1 -> gse_target\nQueued behind a running turn (depth 4, oldest 30m)."
+    );
+}
+
+#[tokio::test]
+async fn test_swarm_send_queue_status_steering() {
+    let resp = run_swarm_send_with_response(json!({
+        "accepted": true,
+        "msg_id": "msg_s1",
+        "queue": {
+            "status": "steering",
+            "depth": 0,
+            "oldest_age_ms": 0
+        }
+    }))
+    .await;
+
+    assert_ne!(resp["result"]["isError"], true);
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        text,
+        "Queued msg_s1 -> gse_target\nSteering into the running turn."
+    );
+}
+
+#[tokio::test]
+async fn test_swarm_send_queue_status_absent_and_unknown() {
+    // Absent queue (idle target or cross-machine relay): nothing extra appended.
+    let resp = run_swarm_send_with_response(json!({
+        "accepted": true,
+        "msg_id": "msg_relay1"
+    }))
+    .await;
+    assert_ne!(resp["result"]["isError"], true);
+    assert_eq!(
+        resp["result"]["content"][0]["text"].as_str().unwrap(),
+        "Queued msg_relay1 -> gse_target"
+    );
+
+    // Unknown status in queue object: tolerated, nothing extra appended.
+    let resp = run_swarm_send_with_response(json!({
+        "accepted": true,
+        "msg_id": "msg_unknown1",
+        "queue": {
+            "status": "future_mode",
+            "depth": 1,
+            "oldest_age_ms": 5000
+        }
+    }))
+    .await;
+    assert_ne!(resp["result"]["isError"], true);
+    assert_eq!(
+        resp["result"]["content"][0]["text"].as_str().unwrap(),
+        "Queued msg_unknown1 -> gse_target"
+    );
+}
+
 #[tokio::test]
 async fn test_swarm_read_history_only_renders_header_and_compact_blocks() {
     let p = StubPigeon::start(Behaviour {

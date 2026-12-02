@@ -361,6 +361,53 @@ async fn ensure_mailbox(
     Ok(session_id.to_string())
 }
 
+#[derive(serde::Deserialize)]
+struct SendQueueStatus {
+    status: String,
+    #[serde(default)]
+    depth: Option<u64>,
+    #[serde(default)]
+    oldest_age_ms: Option<f64>,
+}
+
+fn format_queue_age(ms: f64) -> String {
+    let secs = if ms.is_finite() && ms > 0.0 {
+        (ms / 1000.0).round() as u64
+    } else {
+        0
+    };
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins}m");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if rem_mins > 0 {
+        format!("{hours}h{rem_mins}m")
+    } else {
+        format!("{hours}h")
+    }
+}
+
+fn format_send_queue(queue_val: Option<&Value>) -> Option<String> {
+    let q: SendQueueStatus = serde_json::from_value(queue_val?.clone()).ok()?;
+    match q.status.as_str() {
+        "queued" => match (q.depth, q.oldest_age_ms) {
+            (Some(depth), Some(age_ms)) => Some(format!(
+                "Queued behind a running turn (depth {depth}, oldest {}).",
+                format_queue_age(age_ms)
+            )),
+            (Some(depth), None) => Some(format!("Queued behind a running turn (depth {depth}).")),
+            (None, _) => Some("Queued behind a running turn.".to_string()),
+        },
+        "steering" => Some("Steering into the running turn.".to_string()),
+        _ => None,
+    }
+}
+
 async fn handle_swarm_send(
     client: &reqwest::Client,
     config: &SwarmMcpServerConfig,
@@ -439,6 +486,9 @@ async fn handle_swarm_send(
     let mut result_text = format!("Queued {msg_id} -> {to}");
     if banked {
         result_text.push_str(" (waiting in its mailbox)");
+    } else if let Some(queue_line) = format_send_queue(send_res.get("queue")) {
+        result_text.push('\n');
+        result_text.push_str(&queue_line);
     }
 
     // Query pending count for sender
@@ -2518,6 +2568,67 @@ mod list_format_tests {
         assert_eq!(
             format_ack_warning(2),
             "warning: 2 messages could not be acknowledged and may be shown again"
+        );
+    }
+
+    #[test]
+    fn test_format_queue_age() {
+        assert_eq!(format_queue_age(0.0), "0s");
+        assert_eq!(format_queue_age(-500.0), "0s");
+        assert_eq!(format_queue_age(400.0), "0s");
+        assert_eq!(format_queue_age(500.0), "1s");
+        assert_eq!(format_queue_age(59_499.0), "59s");
+        assert_eq!(format_queue_age(59_500.0), "1m");
+        assert_eq!(format_queue_age(1_842_000.0), "30m");
+        assert_eq!(format_queue_age(3_600_000.0), "1h");
+        assert_eq!(format_queue_age(5_400_000.0), "1h30m");
+        assert_eq!(format_queue_age(f64::NAN), "0s");
+        assert_eq!(format_queue_age(f64::INFINITY), "0s");
+    }
+
+    #[test]
+    fn test_format_send_queue() {
+        assert_eq!(format_send_queue(None), None);
+        assert_eq!(format_send_queue(Some(&json!(null))), None);
+        assert_eq!(format_send_queue(Some(&json!("bad"))), None);
+
+        assert_eq!(
+            format_send_queue(Some(&json!({
+                "status": "queued",
+                "depth": 4,
+                "oldest_age_ms": 1_842_000,
+                "oldest_queued_at": 1_764_610_000_000i64,
+                "unknown_extra": true
+            }))),
+            Some("Queued behind a running turn (depth 4, oldest 30m).".to_string())
+        );
+        assert_eq!(
+            format_send_queue(Some(&json!({
+                "status": "queued",
+                "depth": 2
+            }))),
+            Some("Queued behind a running turn (depth 2).".to_string())
+        );
+        assert_eq!(
+            format_send_queue(Some(&json!({
+                "status": "queued"
+            }))),
+            Some("Queued behind a running turn.".to_string())
+        );
+        assert_eq!(
+            format_send_queue(Some(&json!({
+                "status": "steering",
+                "depth": 0,
+                "oldest_age_ms": 0
+            }))),
+            Some("Steering into the running turn.".to_string())
+        );
+        assert_eq!(
+            format_send_queue(Some(&json!({
+                "status": "unknown_future_status",
+                "depth": 1
+            }))),
+            None
         );
     }
 }
