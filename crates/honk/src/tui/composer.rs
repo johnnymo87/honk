@@ -167,10 +167,10 @@ pub fn paste(state: &mut EditorState, handler: &edtui::EditorEventHandler, text:
 }
 
 /// Workaround for a remaining upstream edtui 0.11.10 bug in `PasteOverSelection`
-/// (`src/actions/cpaste.rs`): after `delete_selection` clamps the cursor, it
-/// unconditionally resets `state.cursor.row = selection.start().row` before calling
-/// `insert_str`. Pasting empty text over a trailing visual-line selection (`Vp` with an
-/// empty internal clipboard, or an empty bracketed paste in Visual mode) makes
+/// (preiter93/edtui#87, `src/actions/cpaste.rs`): after `delete_selection` clamps the
+/// cursor, it unconditionally resets `state.cursor.row = selection.start().row` before
+/// calling `insert_str`. Pasting empty text over a trailing visual-line selection (`Vp`
+/// with an empty internal clipboard, or an empty bracketed paste in Visual mode) makes
 /// `insert_str` a no-op and leaves `cursor.row == lines.len()` out of bounds.
 /// (`VGd` and `VGc` were fixed upstream in preiter93/edtui#82 / v0.11.10.)
 pub fn clamp_cursor(state: &mut EditorState) {
