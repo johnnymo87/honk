@@ -1044,13 +1044,16 @@ impl Hub {
             .unwrap_or(false)
     }
 
-    pub async fn session_call(
+    /// Calls a session-scoped RPC method on a side connection, returning the
+    /// structured JSON-RPC `result` (`Ok(Ok(val))`) or `error` (`Ok(Err(err))`)
+    /// so callers can inspect `error.data.kind` without string parsing.
+    pub async fn session_call_rpc(
         &self,
         sid: &str,
         method: &str,
         params: Value,
         timeout: Duration,
-    ) -> anyhow::Result<Value> {
+    ) -> anyhow::Result<Result<Value, Value>> {
         let init_opts = UpstreamOpts {
             allow_production: self.args.allow_production_upstream,
             client_capabilities: serde_json::json!({
@@ -1093,7 +1096,7 @@ impl Hub {
         }
 
         // Guaranteed cleanup on every path after initialize
-        let call_result: anyhow::Result<Value> = async {
+        let call_result: anyhow::Result<Result<Value, Value>> = async {
             side_up
                 .subscribe_with(
                     Some(sid),
@@ -1105,12 +1108,18 @@ impl Hub {
                 .await
                 .context("failed to subscribe session stream")?;
 
-            let res = side_up
-                .call(method, params, Some(sid), timeout)
+            let (_stream_key, frame) = side_up
+                .call_full(method, params, Some(sid), timeout)
                 .await
                 .context("failed to call method on side connection")?;
 
-            Ok(res)
+            if let Some(err) = frame.get("error") {
+                Ok(Err(err.clone()))
+            } else if let Some(result) = frame.get("result") {
+                Ok(Ok(result.clone()))
+            } else {
+                Ok(Ok(frame))
+            }
         }
         .await;
 
@@ -1123,6 +1132,19 @@ impl Hub {
         }
 
         call_result
+    }
+
+    pub async fn session_call(
+        &self,
+        sid: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
+        match self.session_call_rpc(sid, method, params, timeout).await? {
+            Ok(val) => Ok(val),
+            Err(err) => anyhow::bail!("RPC error calling '{method}': {err}"),
+        }
     }
 
     pub async fn export(&self, sid: &str) -> anyhow::Result<Export> {

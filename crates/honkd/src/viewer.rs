@@ -1466,13 +1466,19 @@ pub async fn viewer_loop(socket: WebSocket, hub: Arc<Hub>) {
                         break;
                     }
                     continue;
-                } else if method.is_some_and(|m| m == "_honk/undo" || m == "_honk/redo") {
+                } else if method.is_some_and(|m| {
+                    matches!(
+                        m,
+                        "_honk/undo" | "_honk/redo" | "_honk/trash/list" | "_honk/trash/restore"
+                    )
+                }) {
+                    let m = method.unwrap();
                     let sid_opt = params.get("sessionId").and_then(Value::as_str);
                     let Some(sid) = sid_opt else {
                         let err_resp = crate::rpc::error(
                             id,
                             -32602,
-                            format!("Missing sessionId in {}", method.unwrap_or("")),
+                            format!("Missing sessionId in {m}"),
                             None,
                         );
                         if !viewer
@@ -1484,9 +1490,46 @@ pub async fn viewer_loop(socket: WebSocket, hub: Arc<Hub>) {
                         continue;
                     };
 
-                    let dir = match method.unwrap() {
-                        "_honk/undo" => crate::session::RevertDir::Undo,
+                    let dir = match m {
+                        "_honk/undo" => {
+                            let confirm = params
+                                .get("confirm")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            crate::session::RevertDir::Undo { confirm }
+                        }
                         "_honk/redo" => crate::session::RevertDir::Redo,
+                        "_honk/trash/list" => {
+                            let include_restored = params
+                                .get("includeRestored")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            crate::session::RevertDir::TrashList { include_restored }
+                        }
+                        "_honk/trash/restore" => {
+                            let Some(batch_id) = params
+                                .get("batchId")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                let err_resp = crate::rpc::error(
+                                    id,
+                                    -32602,
+                                    "Missing batchId in _honk/trash/restore",
+                                    None,
+                                );
+                                if !viewer
+                                    .tx
+                                    .send_frame(Message::Text(err_resp.to_string().into()))
+                                {
+                                    break;
+                                }
+                                continue;
+                            };
+                            crate::session::RevertDir::TrashRestore {
+                                batch_id: batch_id.to_string(),
+                            }
+                        }
                         _ => unreachable!(),
                     };
 
@@ -1527,7 +1570,7 @@ pub async fn viewer_loop(socket: WebSocket, hub: Arc<Hub>) {
 
                         if tx
                             .send(crate::session::SessionMsg::Revert {
-                                dir,
+                                dir: dir.clone(),
                                 viewer_id: viewer.id,
                                 viewer: viewer.tx.clone(),
                                 is_honk_aware: viewer.is_honk_aware,
@@ -1561,6 +1604,28 @@ pub async fn viewer_loop(socket: WebSocket, hub: Arc<Hub>) {
                             }
                         }
                     }
+                } else if method.is_some_and(|m| {
+                    matches!(
+                        m,
+                        "_goose/unstable/session/conversation/truncate"
+                            | "_goose/unstable/session/conversation/truncate_from_message"
+                            | "_goose/unstable/session/conversation/trash_turn"
+                            | "_goose/unstable/session/conversation/restore_trash"
+                    )
+                }) {
+                    let err_resp = crate::rpc::error(
+                        id,
+                        -32601,
+                        "direct destructive goose methods are blocked by honkd; use _honk/undo, _honk/redo, or _honk/trash/*",
+                        None,
+                    );
+                    if !viewer
+                        .tx
+                        .send_frame(Message::Text(err_resp.to_string().into()))
+                    {
+                        break;
+                    }
+                    continue;
                 } else if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
                     let session_tx = {
                         let sessions = hub.sessions.read().await;

@@ -487,13 +487,26 @@ async fn test_undo_redo_viewer_routing() {
         .await;
     assert_eq!(r3["error"]["code"], -32002);
     // StubGoose runs the real HONK_GOOSE_BIN, so the answer depends on that binary: a goose
-    // without truncateFromMessage gets the capability refusal; the patched goose
-    // (johnnymo87/goose patch 21, since patched-1.54.0.15) has it and answers
-    // "nothing to undo" for this empty conversation. Either proves the routing this test is about.
+    // without conversationTrash gets the capability refusal; a goose with conversationTrash >= 1
+    // answers "nothing to undo" for this empty conversation. Either proves the routing this test is about.
     let msg = r3["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        msg == "goose does not support undo (needs patched goose with truncateFromMessage)"
-            || msg == "nothing to undo",
+        msg.contains("conversationTrash >= 1") || msg == "nothing to undo",
         "unexpected undo refusal: {msg:?}"
+    );
+
+    // 3. Direct destructive goose methods are blocked by honkd viewer passthrough.
+    let r4 = v
+        .call(
+            "_goose/unstable/session/conversation/truncate_from_message",
+            serde_json::json!({ "sessionId": sid, "messageId": "msg_1" }),
+        )
+        .await;
+    assert_eq!(r4["error"]["code"], -32601);
+    assert!(
+        r4["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("blocked by honkd")
     );
 }

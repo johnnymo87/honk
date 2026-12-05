@@ -6373,7 +6373,7 @@ fn test_undo_success_returned_notice() {
     assert_eq!(notice.kind, NoticeKind::Returned);
     assert_eq!(
         notice.text,
-        "undid 1 turn; files are not restored. /redo restores until the next prompt."
+        "undid 1 turn; files are not restored. /redo restores."
     );
     assert_eq!(notice.returned_text.as_deref(), Some("my previous prompt"));
     assert!(notice.note_composer_refill);
@@ -6409,7 +6409,7 @@ fn test_undo_success_returned_notice() {
 
     assert_eq!(
         notice2.text,
-        "undid 2 turns; files are not restored. /redo restores until the next prompt."
+        "undid 2 turns; files are not restored. /redo restores."
     );
     assert_eq!(notice2.returned_text.as_deref(), Some("another prompt"));
     assert!(notice2.note_composer_refill);
@@ -7984,5 +7984,144 @@ fn test_model_cross_provider_suppresses_intermediate_model_notice() {
     assert!(
         final_notices.contains(&"model: claude-opus-5-5 → gpt-6-astra".to_string()),
         "expected final model notice: {final_notices:?}"
+    );
+}
+
+#[test]
+fn test_undo_bang_and_slice_notice_and_trash_commands() {
+    let (mut core, _) = new_test_core();
+
+    // 1. /undo! sends confirm: true
+    let effs = core.handle(Input::Line("/undo!".into()));
+    let (req_id, params) = effs
+        .iter()
+        .find_map(|e| match e {
+            Effect::Request { id, method, params } if method == "_honk/undo" => {
+                Some((*id, params.clone()))
+            }
+            _ => None,
+        })
+        .expect("should send _honk/undo");
+    assert_eq!(params["confirm"], true);
+
+    let resp_effs = core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "batchId": "trash_1",
+            "turns": 1,
+            "rowCount": 14,
+            "steerCount": 2,
+            "laterTurnCount": 5,
+            "text": "my prompt",
+            "messageId": "msg_honk_1"
+        }
+    })));
+    let notice = resp_effs
+        .iter()
+        .find_map(|e| match e {
+            Effect::Notice(n) => Some(n),
+            _ => None,
+        })
+        .expect("undo notice");
+    assert_eq!(
+        notice.text,
+        "undid 1 turn (14 msgs, 2 steers); kept 5 later turns. Files are not restored; /redo restores."
+    );
+
+    // 2. /redo with laterTurnsExist notes in-place restore
+    let redo_effs = core.handle(Input::Line("/redo".into()));
+    let redo_id = redo_effs
+        .iter()
+        .find_map(|e| match e {
+            Effect::Request { id, method, .. } if method == "_honk/redo" => Some(*id),
+            _ => None,
+        })
+        .expect("should send _honk/redo");
+    let redo_resp = core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "id": redo_id,
+        "result": {
+            "restored": 1,
+            "cleared": true,
+            "laterTurnsExist": true
+        }
+    })));
+    let redo_notice = redo_resp
+        .iter()
+        .find_map(|e| match e {
+            Effect::Notice(n) => Some(n),
+            _ => None,
+        })
+        .expect("redo notice");
+    assert_eq!(
+        redo_notice.text,
+        "restored 1 turn in place (later turns did not see it) — nothing left to redo"
+    );
+
+    // 3. /trash list + /trash restore 1
+    let list_effs = core.handle(Input::Line("/trash".into()));
+    let list_id = list_effs
+        .iter()
+        .find_map(|e| match e {
+            Effect::Request { id, method, .. } if method == "_honk/trash/list" => Some(*id),
+            _ => None,
+        })
+        .expect("should send _honk/trash/list");
+    let list_resp = core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "id": list_id,
+        "result": {
+            "batches": [
+                {
+                    "batchId": "trash_42",
+                    "reason": "undo",
+                    "rowCount": 4,
+                    "label": "some old prompt"
+                }
+            ]
+        }
+    })));
+    let list_notice = list_resp
+        .iter()
+        .find_map(|e| match e {
+            Effect::Notice(n) => Some(n),
+            _ => None,
+        })
+        .expect("list notice");
+    assert!(list_notice.text.contains("[1] trash_42"));
+    assert!(list_notice.text.contains("some old prompt"));
+
+    let restore_effs = core.handle(Input::Line("/trash restore 1".into()));
+    let (restore_id, restore_params) = restore_effs
+        .iter()
+        .find_map(|e| match e {
+            Effect::Request { id, method, params } if method == "_honk/trash/restore" => {
+                Some((*id, params.clone()))
+            }
+            _ => None,
+        })
+        .expect("should send _honk/trash/restore");
+    assert_eq!(restore_params["batchId"], "trash_42");
+    let restore_resp = core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "id": restore_id,
+        "result": {
+            "batchId": "trash_42",
+            "restored": 4,
+            "skipped": 0,
+            "reordered": false
+        }
+    })));
+    let restore_notice = restore_resp
+        .iter()
+        .find_map(|e| match e {
+            Effect::Notice(n) => Some(n),
+            _ => None,
+        })
+        .expect("restore notice");
+    assert_eq!(
+        restore_notice.text,
+        "restored trash batch trash_42 (4 msgs)"
     );
 }

@@ -23,10 +23,14 @@ pub struct State {
     /// still load.
     #[serde(default)]
     pub turn_errors: BTreeMap<String, TurnErrorRecord>,
-    /// Soft undo revert state for sessions with hidden turns pending commit.
-    /// Survives eviction and restarts.
-    #[serde(default)]
+    /// Legacy soft-undo revert state from pre-conversationTrash honkd.
+    /// Kept for backward-compatible deserialization; cleared on load/rebuild without truncating.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reverts: BTreeMap<String, Revert>,
+    /// Stack of `trash_*` batchIds created by `/undo` per session, oldest first (top = next `/redo`).
+    /// Cleared on any new human prompt or human steer (swarm/wake turns leave it intact).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub redo_batches: BTreeMap<String, Vec<String>>,
     /// Throwaway goose sessions `_honk/oneshot` created and has not yet deleted
     /// (honk-9qf.31.4). Swept at startup.
     #[serde(default)]
