@@ -1491,13 +1491,7 @@ pub async fn viewer_loop(socket: WebSocket, hub: Arc<Hub>) {
                     };
 
                     let dir = match m {
-                        "_honk/undo" => {
-                            let confirm = params
-                                .get("confirm")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            crate::session::RevertDir::Undo { confirm }
-                        }
+                        "_honk/undo" => crate::session::RevertDir::Undo,
                         "_honk/redo" => crate::session::RevertDir::Redo,
                         "_honk/trash/list" => {
                             let include_restored = params

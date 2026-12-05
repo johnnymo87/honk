@@ -28,9 +28,13 @@ pub struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reverts: BTreeMap<String, Revert>,
     /// Stack of `trash_*` batchIds created by `/undo` per session, oldest first (top = next `/redo`).
-    /// Cleared on any new human prompt or human steer (swarm/wake turns leave it intact).
+    /// Cleared on any new message (human prompt, swarm message, wake, steer, `/compact`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub redo_batches: BTreeMap<String, Vec<String>>,
+    /// Last message ID observed in goose's export right after the most recent `/undo` or `/redo`.
+    /// Used by `/redo` to detect new messages that reached goose outside honkd.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub redo_tail_id: BTreeMap<String, Option<String>>,
     /// Throwaway goose sessions `_honk/oneshot` created and has not yet deleted
     /// (honk-9qf.31.4). Swept at startup.
     #[serde(default)]

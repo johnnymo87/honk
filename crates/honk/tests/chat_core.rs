@@ -7988,11 +7988,11 @@ fn test_model_cross_provider_suppresses_intermediate_model_notice() {
 }
 
 #[test]
-fn test_undo_bang_and_slice_notice_and_trash_commands() {
+fn test_undo_slice_notice_and_trash_commands() {
     let (mut core, _) = new_test_core();
 
-    // 1. /undo! sends confirm: true
-    let effs = core.handle(Input::Line("/undo!".into()));
+    // 1. /undo sends _honk/undo without confirm
+    let effs = core.handle(Input::Line("/undo".into()));
     let (req_id, params) = effs
         .iter()
         .find_map(|e| match e {
@@ -8002,7 +8002,7 @@ fn test_undo_bang_and_slice_notice_and_trash_commands() {
             _ => None,
         })
         .expect("should send _honk/undo");
-    assert_eq!(params["confirm"], true);
+    assert!(params.get("confirm").is_none());
 
     let resp_effs = core.handle(Input::Frame(json!({
         "jsonrpc": "2.0",
@@ -8028,6 +8028,72 @@ fn test_undo_bang_and_slice_notice_and_trash_commands() {
         notice.text,
         "undid 1 turn (14 msgs, 2 steers); kept 5 later turns. Files are not restored; /redo restores."
     );
+
+    // 1b. Non-human sender label appears in undo notice; slash-prefixed human prompt escapes to `//`
+    let effs_swarm = core.handle(Input::Line("/undo".into()));
+    let req_swarm = effs_swarm
+        .iter()
+        .find_map(|e| match e {
+            Effect::Request { id, method, .. } if method == "_honk/undo" => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let resp_swarm = core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "id": req_swarm,
+        "result": {
+            "batchId": "trash_2",
+            "turns": 1,
+            "rowCount": 2,
+            "steerCount": 0,
+            "laterTurnCount": 0,
+            "text": "",
+            "sender": "swarm: peer",
+            "messageId": "msg_s1"
+        }
+    })));
+    let swarm_notice = resp_swarm
+        .iter()
+        .find_map(|e| match e {
+            Effect::Notice(n) => Some(n),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        swarm_notice.text,
+        "undid 1 turn (swarm: peer, 2 msgs); files are not restored. /redo restores."
+    );
+    assert!(!swarm_notice.note_composer_refill);
+
+    let effs_slash = core.handle(Input::Line("/undo".into()));
+    let req_slash = effs_slash
+        .iter()
+        .find_map(|e| match e {
+            Effect::Request { id, method, .. } if method == "_honk/undo" => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let resp_slash = core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "id": req_slash,
+        "result": {
+            "batchId": "trash_3",
+            "turns": 1,
+            "rowCount": 2,
+            "steerCount": 0,
+            "laterTurnCount": 0,
+            "text": "/literal",
+            "messageId": "msg_h2"
+        }
+    })));
+    let slash_notice = resp_slash
+        .iter()
+        .find_map(|e| match e {
+            Effect::Notice(n) => Some(n),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(slash_notice.returned_text.as_deref(), Some("//literal"));
 
     // 2. /redo with laterTurnsExist notes in-place restore
     let redo_effs = core.handle(Input::Line("/redo".into()));

@@ -197,7 +197,7 @@ pub struct ReactivationData {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevertDir {
-    Undo { confirm: bool },
+    Undo,
     Redo,
     TrashList { include_restored: bool },
     TrashRestore { batch_id: String },
@@ -2441,16 +2441,15 @@ impl Session {
                         }
                     }
 
-                    // A new human prompt ends the /redo chain for older undo batches
-                    // (swarm messages, wakes, and slash commands do not).
-                    let prompt_text = extract_prompt_param_text(&params);
-                    if !prompt_text.trim().starts_with('/')
-                        && honk_wire::is_human_prompt(&prompt_text)
+                    // Any new prompt (human, swarm, wake, injected, /compact) ends the /redo chain.
                     {
                         let mut s = self.state_store.lock().await;
-                        if s.state().redo_batches.contains_key(&sid) {
+                        if s.state().redo_batches.contains_key(&sid)
+                            || s.state().redo_tail_id.contains_key(&sid)
+                        {
                             let _ = s.mutate(|st| {
                                 st.redo_batches.remove(&sid);
+                                st.redo_tail_id.remove(&sid);
                             });
                         }
                     }
@@ -3194,14 +3193,16 @@ impl Session {
                 let mut clean_params = params;
                 crate::rpc::strip_honk_meta(&mut clean_params);
 
-                // A human steer also ends the /redo chain for older undo batches.
-                let steer_text = extract_prompt_param_text(&clean_params);
-                if !steer_text.trim().starts_with('/') && honk_wire::is_human_prompt(&steer_text) {
+                // Any steer also ends the /redo chain.
+                {
                     let mut s = self.state_store.lock().await;
-                    if s.state().redo_batches.contains_key(&self.sid) {
+                    if s.state().redo_batches.contains_key(&self.sid)
+                        || s.state().redo_tail_id.contains_key(&self.sid)
+                    {
                         let sid = self.sid.clone();
                         let _ = s.mutate(|st| {
                             st.redo_batches.remove(&sid);
+                            st.redo_tail_id.remove(&sid);
                         });
                     }
                 }
@@ -4654,7 +4655,7 @@ impl Session {
         }
 
         match dir {
-            RevertDir::Undo { confirm } => self.handle_undo(confirm, viewer_id, viewer, id).await,
+            RevertDir::Undo => self.handle_undo(viewer_id, viewer, id).await,
             RevertDir::Redo => self.handle_redo(viewer_id, viewer, id).await,
             RevertDir::TrashRestore { batch_id } => {
                 self.handle_trash_restore(batch_id, viewer_id, viewer, id)
@@ -4752,13 +4753,8 @@ impl Session {
     }
 
     /// Handles `_honk/undo` requests via goose's soft-delete `trash_turn` endpoint.
-    async fn handle_undo(
-        &mut self,
-        confirm: bool,
-        viewer_id: ViewerId,
-        viewer: ViewerTx,
-        id: Value,
-    ) {
+    /// Removes the most recent turn (anyone's kickoff message and the agent's response to it).
+    async fn handle_undo(&mut self, viewer_id: ViewerId, viewer: ViewerTx, id: Value) {
         let export_val = match self.hub.export(&self.sid).await {
             Ok(v) => v,
             Err(e) => {
@@ -4781,8 +4777,13 @@ impl Session {
         let Some(target) = conversation
             .iter()
             .rev()
-            .find(|m| is_human_stop(m))
-            .and_then(|m| m.get("id").and_then(Value::as_str).map(String::from))
+            .find(|m| is_turn_kickoff_export(m))
+            .and_then(|m| {
+                m.get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            })
         else {
             let err = crate::rpc::error(id, -32002, "nothing to undo", None);
             self.send_to_viewer_or_fallback(viewer_id, &viewer, err);
@@ -4791,56 +4792,6 @@ impl Session {
         // Release the export concurrency permit before calling rebuild_from_export_sync
         // (which acquires its own permit).
         drop(export_val);
-
-        if !confirm {
-            let dry_res = self
-                .call_trash_rpc_with_retry(
-                    "_goose/unstable/session/conversation/trash_turn",
-                    json!({
-                        "sessionId": self.sid,
-                        "messageId": target,
-                        "dryRun": true,
-                    }),
-                )
-                .await;
-            let dry = match dry_res {
-                Ok(v) => v,
-                Err((code, msg, data, _)) => {
-                    let err = crate::rpc::error(id, code, msg, data);
-                    self.send_to_viewer_or_fallback(viewer_id, &viewer, err);
-                    return;
-                }
-            };
-            let has_non_human_steer =
-                dry.get("steerTexts")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .any(|s| !honk_wire::is_human_prompt(s))
-                    });
-            if has_non_human_steer {
-                let steer_count = dry.get("steerCount").and_then(Value::as_u64).unwrap_or(0);
-                let later_turn_count = dry
-                    .get("laterTurnCount")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let err = crate::rpc::error(
-                    id,
-                    -32002,
-                    "turn contains a non-human steer; run /undo! to confirm",
-                    Some(json!({
-                        "honk": {
-                            "confirmRequired": true,
-                            "steerCount": steer_count,
-                            "laterTurnCount": later_turn_count,
-                        }
-                    })),
-                );
-                self.send_to_viewer_or_fallback(viewer_id, &viewer, err);
-                return;
-            }
-        }
 
         let trash_res = self
             .call_trash_rpc_with_retry(
@@ -4867,6 +4818,18 @@ impl Session {
             }
         };
 
+        let post_undo_tail = match self.rebuild_from_export_sync().await {
+            Ok(export_val) => Some(last_conversation_msg_id(&export_val)),
+            Err(e) => {
+                tracing::warn!(
+                    "Session {}: rebuild after trash_turn failed: {e:#}; scheduling async rebuild",
+                    self.sid
+                );
+                self.start_rebuild().await;
+                None
+            }
+        };
+
         let batch_id = trash
             .get("batchId")
             .and_then(Value::as_str)
@@ -4877,16 +4840,13 @@ impl Session {
             let bid = batch_id.clone();
             let mut s = self.state_store.lock().await;
             let _ = s.mutate(|st| {
-                st.redo_batches.entry(sid).or_default().push(bid);
+                st.redo_batches.entry(sid.clone()).or_default().push(bid);
+                if let Some(tail) = post_undo_tail {
+                    st.redo_tail_id.insert(sid, tail);
+                } else {
+                    st.redo_tail_id.remove(&sid);
+                }
             });
-        }
-
-        if let Err(e) = self.rebuild_from_export_sync().await {
-            tracing::warn!(
-                "Session {}: rebuild after trash_turn failed: {e:#}; scheduling async rebuild",
-                self.sid
-            );
-            self.start_rebuild().await;
         }
 
         let row_count = trash.get("rowCount").and_then(Value::as_u64).unwrap_or(0);
@@ -4894,39 +4854,91 @@ impl Session {
             .get("kickoffText")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let trigger = honk_wire::classify(kickoff_text);
+        // Only return human prompts to the composer; undoing a swarm message, wake,
+        // or injected prompt should not dump raw envelopes into the user's composer.
+        let (composer_text, sender) = if trigger == honk_wire::Trigger::You {
+            (kickoff_text, None)
+        } else {
+            ("", Some(trigger.label()))
+        };
         let steer_count = trash.get("steerCount").and_then(Value::as_u64).unwrap_or(0);
         let later_turn_count = trash
             .get("laterTurnCount")
             .and_then(Value::as_u64)
             .unwrap_or(0);
 
-        let reply = json!({
+        let mut reply = json!({
             "batchId": batch_id,
             "turns": 1,
             "rowCount": row_count,
-            "text": kickoff_text,
+            "text": composer_text,
             "messageId": target,
             "steerCount": steer_count,
             "laterTurnCount": later_turn_count,
         });
+        if let Some(s) = sender {
+            reply["sender"] = json!(s);
+        }
         let resp = crate::rpc::response(id, reply);
         self.send_to_viewer_or_fallback(viewer_id, &viewer, resp);
     }
 
     /// Handles `_honk/redo` requests via honkd's redo stack + goose's `list_trash` / `restore_trash`.
     async fn handle_redo(&mut self, viewer_id: ViewerId, viewer: ViewerTx, id: Value) {
-        let mut stack = {
+        let (mut stack, expected_tail) = {
             let s = self.state_store.lock().await;
-            s.state()
-                .redo_batches
-                .get(&self.sid)
-                .cloned()
-                .unwrap_or_default()
+            (
+                s.state()
+                    .redo_batches
+                    .get(&self.sid)
+                    .cloned()
+                    .unwrap_or_default(),
+                s.state().redo_tail_id.get(&self.sid).cloned(),
+            )
         };
         if stack.is_empty() {
             let err = crate::rpc::error(id, -32002, "nothing to redo", None);
             self.send_to_viewer_or_fallback(viewer_id, &viewer, err);
             return;
+        }
+
+        // Guard against messages that reached goose outside honkd: if the conversation
+        // tail has changed since the last /undo or /redo, end the /redo chain.
+        if let Some(expected) = expected_tail {
+            let export_val = match self.hub.export(&self.sid).await {
+                Ok(v) => v,
+                Err(e) => {
+                    let err = crate::rpc::error(
+                        id,
+                        -32002,
+                        format!("failed to export session: {e:#}"),
+                        None,
+                    );
+                    self.send_to_viewer_or_fallback(viewer_id, &viewer, err);
+                    return;
+                }
+            };
+            let current_tail = last_conversation_msg_id(&export_val);
+            drop(export_val);
+            if current_tail != expected {
+                {
+                    let sid = self.sid.clone();
+                    let mut s = self.state_store.lock().await;
+                    let _ = s.mutate(|st| {
+                        st.redo_batches.remove(&sid);
+                        st.redo_tail_id.remove(&sid);
+                    });
+                }
+                let err = crate::rpc::error(
+                    id,
+                    -32002,
+                    "nothing to redo (new messages arrived; use /trash to restore older turns)",
+                    None,
+                );
+                self.send_to_viewer_or_fallback(viewer_id, &viewer, err);
+                return;
+            }
         }
 
         let list_res = self
@@ -4973,6 +4985,7 @@ impl Session {
                 let mut s = self.state_store.lock().await;
                 let _ = s.mutate(|st| {
                     st.redo_batches.remove(&sid);
+                    st.redo_tail_id.remove(&sid);
                 });
             }
             let err = crate::rpc::error(id, -32002, "nothing to redo", None);
@@ -5006,31 +5019,40 @@ impl Session {
             }
         };
 
-        {
-            let sid = self.sid.clone();
-            let mut s = self.state_store.lock().await;
-            let _ = s.mutate(|st| {
-                if stack.is_empty() {
-                    st.redo_batches.remove(&sid);
-                } else {
-                    st.redo_batches.insert(sid, stack);
-                }
-            });
-        }
-
-        let later_turns_exist = match self.rebuild_from_export_sync().await {
-            Ok(export_val) => first_msg_id
-                .as_deref()
-                .is_some_and(|fid| has_later_kickoff_after(&export_val, fid)),
+        let (later_turns_exist, post_redo_tail) = match self.rebuild_from_export_sync().await {
+            Ok(export_val) => (
+                first_msg_id
+                    .as_deref()
+                    .is_some_and(|fid| has_later_kickoff_after(&export_val, fid)),
+                Some(last_conversation_msg_id(&export_val)),
+            ),
             Err(e) => {
                 tracing::warn!(
                     "Session {}: rebuild after restore_trash failed: {e:#}; scheduling async rebuild",
                     self.sid
                 );
                 self.start_rebuild().await;
-                false
+                (false, None)
             }
         };
+
+        {
+            let sid = self.sid.clone();
+            let mut s = self.state_store.lock().await;
+            let _ = s.mutate(|st| {
+                if stack.is_empty() {
+                    st.redo_batches.remove(&sid);
+                    st.redo_tail_id.remove(&sid);
+                } else {
+                    st.redo_batches.insert(sid.clone(), stack);
+                    if let Some(tail) = post_redo_tail {
+                        st.redo_tail_id.insert(sid, tail);
+                    } else {
+                        st.redo_tail_id.remove(&sid);
+                    }
+                }
+            });
+        }
 
         let restored_rows = restore_val
             .get("restored")
@@ -5151,20 +5173,6 @@ impl Session {
     }
 }
 
-fn extract_prompt_param_text(params: &Value) -> String {
-    let mut text = String::new();
-    if let Some(arr) = params.get("prompt").and_then(Value::as_array) {
-        for block in arr {
-            if block.get("type").and_then(Value::as_str) == Some("text")
-                && let Some(t) = block.get("text").and_then(Value::as_str)
-            {
-                text.push_str(t);
-            }
-        }
-    }
-    text
-}
-
 fn map_trash_error_message(kind: &str, err_val: &Value) -> String {
     let raw = err_val
         .pointer("/data/message")
@@ -5182,6 +5190,15 @@ fn map_trash_error_message(kind: &str, err_val: &Value) -> String {
         "invalid_params" => format!("invalid parameters: {raw}"),
         _ => raw.to_string(),
     }
+}
+
+fn last_conversation_msg_id(export_val: &Value) -> Option<String> {
+    export_val
+        .get("conversation")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+        .and_then(|m| m.get("id").and_then(Value::as_str))
+        .map(String::from)
 }
 
 fn has_later_kickoff_after(export_val: &Value, first_msg_id: &str) -> bool {
@@ -5233,28 +5250,12 @@ fn is_turn_kickoff_export(msg: &Value) -> bool {
     {
         return false;
     }
+    if extract_msg_text(msg)
+        == "You MUST call the `final_output` tool NOW with the final output for the user."
+    {
+        return false;
+    }
     true
-}
-
-fn is_human_stop(msg: &Value) -> bool {
-    if msg.get("role").and_then(Value::as_str) != Some("user") {
-        return false;
-    }
-    match msg.get("id").and_then(Value::as_str) {
-        Some(s) if s.starts_with("msg_honk_") => {}
-        _ => return false,
-    };
-    if msg.pointer("/metadata/steer").and_then(Value::as_bool) == Some(true) {
-        return false;
-    }
-    if !honk_wire::export::is_message_user_visible(msg) {
-        return false;
-    }
-    let text = extract_msg_text(msg);
-    if text.trim().starts_with('/') {
-        return false;
-    }
-    honk_wire::is_human_prompt(&text)
 }
 
 fn extract_msg_text(msg: &Value) -> String {
@@ -7072,7 +7073,7 @@ mod tests {
 
         session
             .on_msg(SessionMsg::Revert {
-                dir: RevertDir::Undo { confirm: false },
+                dir: RevertDir::Undo,
                 viewer_id: 1,
                 viewer,
                 is_honk_aware: true,
@@ -7103,7 +7104,7 @@ mod tests {
         session.turn.run = Some("run_1".to_string());
         session
             .on_msg(SessionMsg::Revert {
-                dir: RevertDir::Undo { confirm: false },
+                dir: RevertDir::Undo,
                 viewer_id: 1,
                 viewer: viewer.clone(),
                 is_honk_aware: true,
@@ -7123,7 +7124,7 @@ mod tests {
         session.mcp_op_running = true;
         session
             .on_msg(SessionMsg::Revert {
-                dir: RevertDir::Undo { confirm: false },
+                dir: RevertDir::Undo,
                 viewer_id: 1,
                 viewer: viewer.clone(),
                 is_honk_aware: true,
@@ -7138,7 +7139,7 @@ mod tests {
         session.state = ActorState::Rebuilding;
         session
             .on_msg(SessionMsg::Revert {
-                dir: RevertDir::Undo { confirm: false },
+                dir: RevertDir::Undo,
                 viewer_id: 1,
                 viewer,
                 is_honk_aware: true,
@@ -7155,8 +7156,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_single_turn_slice_undo_preserves_swarm_turns_and_redo_restores_in_place() {
-        let sid = "ses_slice_undo";
+    async fn test_undo_removes_last_turn_regardless_of_sender_and_redo_restores_one_by_one() {
+        let sid = "ses_tail_undo";
         let (mut session, _d, fake) = create_test_session(sid, ActorState::Live).await;
         enable_trash_capability(&session);
         fake.set_conversation_trash_version(Some(1));
@@ -7239,10 +7240,10 @@ mod tests {
         );
         session.attach_live(1, viewer.clone(), true);
 
-        // 1. First /undo removes ONLY P2 + A2; S1, AS1, S2, AS2 survive!
+        // 1. First /undo removes S2 + AS2 (the most recent turn); does not refill composer with swarm XML.
         session
             .on_msg(SessionMsg::Revert {
-                dir: RevertDir::Undo { confirm: false },
+                dir: RevertDir::Undo,
                 viewer_id: 1,
                 viewer: viewer.clone(),
                 is_honk_aware: true,
@@ -7252,31 +7253,17 @@ mod tests {
 
         let resp1 = recv_rpc_frame(&mut v_rx).await;
         assert_eq!(resp1["id"], 1);
-        assert_eq!(resp1["result"]["messageId"], "msg_honk_p2");
-        assert_eq!(resp1["result"]["text"], "second human prompt");
+        assert_eq!(resp1["result"]["messageId"], "msg_honk_s2");
+        assert_eq!(resp1["result"]["text"], "");
         assert_eq!(resp1["result"]["rowCount"], 2);
-        assert_eq!(resp1["result"]["laterTurnCount"], 1);
+        assert_eq!(resp1["result"]["laterTurnCount"], 0);
         assert!(replay_rx.try_recv().is_ok(), "reset+replay sent");
-
-        // Verify surviving transcript still contains S1 and S2, but not P2.
-        let log_text: String = session
-            .log
-            .entries()
-            .iter()
-            .map(|e| e.raw().to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(log_text.contains("msg_honk_p1"));
-        assert!(log_text.contains("msg_honk_s1"));
-        assert!(!log_text.contains("msg_honk_p2"));
-        assert!(log_text.contains("msg_honk_s2"));
-        // client_prompts updated to 3 (p1, s1, s2)
         assert_eq!(session.turn.client_prompts, 3);
 
-        // 2. Second /undo removes ONLY P1 + A1; S1 and S2 still survive!
+        // 2. Second /undo removes P2 + A2 and returns the human prompt to the composer.
         session
             .on_msg(SessionMsg::Revert {
-                dir: RevertDir::Undo { confirm: false },
+                dir: RevertDir::Undo,
                 viewer_id: 1,
                 viewer: viewer.clone(),
                 is_honk_aware: true,
@@ -7285,14 +7272,16 @@ mod tests {
             .await;
 
         let resp2 = recv_rpc_frame(&mut v_rx).await;
-        assert_eq!(resp2["result"]["messageId"], "msg_honk_p1");
-        assert_eq!(resp2["result"]["laterTurnCount"], 2);
+        assert_eq!(resp2["result"]["messageId"], "msg_honk_p2");
+        assert_eq!(resp2["result"]["text"], "second human prompt");
+        assert_eq!(resp2["result"]["laterTurnCount"], 0);
         assert!(replay_rx.try_recv().is_ok());
+        assert_eq!(session.turn.client_prompts, 2);
 
-        // 3. Third /undo -> nothing to undo (only swarm turns remain)
+        // 3. First /redo restores P2 (cleared=false, laterTurnsExist=false)
         session
             .on_msg(SessionMsg::Revert {
-                dir: RevertDir::Undo { confirm: false },
+                dir: RevertDir::Redo,
                 viewer_id: 1,
                 viewer: viewer.clone(),
                 is_honk_aware: true,
@@ -7300,44 +7289,32 @@ mod tests {
             })
             .await;
         let resp3 = recv_rpc_frame(&mut v_rx).await;
-        assert_eq!(resp3["error"]["message"], "nothing to undo");
-
-        // 4. First /redo restores P1 in place (cleared=false, laterTurnsExist=true)
-        session
-            .on_msg(SessionMsg::Revert {
-                dir: RevertDir::Redo,
-                viewer_id: 1,
-                viewer: viewer.clone(),
-                is_honk_aware: true,
-                id: json!(4),
-            })
-            .await;
-        let resp4 = recv_rpc_frame(&mut v_rx).await;
-        assert_eq!(resp4["result"]["restored"], 1);
-        assert_eq!(resp4["result"]["cleared"], false);
-        assert_eq!(resp4["result"]["laterTurnsExist"], true);
+        assert_eq!(resp3["result"]["restored"], 1);
+        assert_eq!(resp3["result"]["cleared"], false);
+        assert_eq!(resp3["result"]["laterTurnsExist"], false);
         assert!(replay_rx.try_recv().is_ok());
+        assert_eq!(session.turn.client_prompts, 3);
 
-        // 5. Second /redo restores P2 in place (cleared=true, laterTurnsExist=true)
+        // 4. Second /redo restores S2 (cleared=true, laterTurnsExist=false)
         session
             .on_msg(SessionMsg::Revert {
                 dir: RevertDir::Redo,
                 viewer_id: 1,
                 viewer,
                 is_honk_aware: true,
-                id: json!(5),
+                id: json!(4),
             })
             .await;
-        let resp5 = recv_rpc_frame(&mut v_rx).await;
-        assert_eq!(resp5["result"]["restored"], 1);
-        assert_eq!(resp5["result"]["cleared"], true);
-        assert_eq!(resp5["result"]["laterTurnsExist"], true);
+        let resp4 = recv_rpc_frame(&mut v_rx).await;
+        assert_eq!(resp4["result"]["restored"], 1);
+        assert_eq!(resp4["result"]["cleared"], true);
+        assert_eq!(resp4["result"]["laterTurnsExist"], false);
         assert!(replay_rx.try_recv().is_ok());
         assert_eq!(session.turn.client_prompts, 4);
     }
 
     #[tokio::test]
-    async fn test_swarm_prompt_after_undo_does_not_destroy_redo_but_human_prompt_ends_redo_chain() {
+    async fn test_any_new_message_after_undo_ends_redo_but_trash_keeps_batch_recoverable() {
         let sid = "ses_redo_cutoff";
         let (mut session, _d, fake) = create_test_session(sid, ActorState::Live).await;
         enable_trash_capability(&session);
@@ -7372,7 +7349,7 @@ mod tests {
         // Undo P1
         session
             .on_msg(SessionMsg::Revert {
-                dir: RevertDir::Undo { confirm: false },
+                dir: RevertDir::Undo,
                 viewer_id: 1,
                 viewer: viewer.clone(),
                 is_honk_aware: true,
@@ -7382,7 +7359,8 @@ mod tests {
         let undo_resp = recv_rpc_frame(&mut v_rx).await;
         let batch_id = undo_resp["result"]["batchId"].as_str().unwrap().to_string();
 
-        // A swarm message arrives via SendPrompt -> MUST NOT call truncate_from_message and MUST NOT clear redo_batches!
+        // Any new message (including a swarm message) arrives via SendPrompt ->
+        // MUST NOT call truncate_from_message, and MUST clear redo_batches!
         session
             .on_msg(SessionMsg::Prompt {
                 viewer_id: 1,
@@ -7396,31 +7374,6 @@ mod tests {
             })
             .await;
         assert_eq!(fake.truncate_calls().len(), 0);
-        {
-            let s = session.state_store.lock().await;
-            assert_eq!(
-                s.state().redo_batches.get(sid).map(Vec::as_slice),
-                Some(&[batch_id.clone()][..])
-            );
-        }
-
-        // Clear inflight so a real human prompt goes through SendPrompt.
-        session.turn.inflight = None;
-        session.turn.run = None;
-
-        // Sending a new human prompt through SendPrompt clears the /redo stack.
-        session
-            .on_msg(SessionMsg::Prompt {
-                viewer_id: 1,
-                viewer: viewer.clone(),
-                is_honk_aware: true,
-                id: json!(20),
-                params: json!({
-                    "sessionId": sid,
-                    "prompt": [{"type": "text", "text": "a brand new human prompt"}]
-                }),
-            })
-            .await;
         {
             let s = session.state_store.lock().await;
             assert!(!s.state().redo_batches.contains_key(sid));
@@ -7475,13 +7428,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_undo_non_human_steer_requires_confirm_and_compaction_refuses() {
+    async fn test_undo_with_steer_needs_no_confirm_and_compaction_still_refuses() {
         let sid = "ses_undo_guards";
         let (mut session, _d, fake) = create_test_session(sid, ActorState::Live).await;
         enable_trash_capability(&session);
         fake.set_conversation_trash_version(Some(1));
 
-        // Turn with a non-human steer inside
+        // Turn with a non-human steer inside succeeds directly without confirmation
         fake.set_export_data(
             sid,
             json!({
@@ -7515,10 +7468,9 @@ mod tests {
         let viewer = test_viewer_tx(v_tx);
         session.attach_live(1, viewer.clone(), true);
 
-        // Without confirm: refused with confirmRequired
         session
             .on_msg(SessionMsg::Revert {
-                dir: RevertDir::Undo { confirm: false },
+                dir: RevertDir::Undo,
                 viewer_id: 1,
                 viewer: viewer.clone(),
                 is_honk_aware: true,
@@ -7526,24 +7478,10 @@ mod tests {
             })
             .await;
         let r1 = recv_rpc_frame(&mut v_rx).await;
-        assert_eq!(r1["error"]["data"]["honk"]["confirmRequired"], true);
-        assert!(r1["error"]["message"].as_str().unwrap().contains("/undo!"));
+        assert_eq!(r1["result"]["rowCount"], 3);
+        assert_eq!(r1["result"]["steerCount"], 1);
 
-        // With confirm: succeeds
-        session
-            .on_msg(SessionMsg::Revert {
-                dir: RevertDir::Undo { confirm: true },
-                viewer_id: 1,
-                viewer: viewer.clone(),
-                is_honk_aware: true,
-                id: json!(2),
-            })
-            .await;
-        let r2 = recv_rpc_frame(&mut v_rx).await;
-        assert_eq!(r2["result"]["rowCount"], 3);
-        assert_eq!(r2["result"]["steerCount"], 1);
-
-        // Compaction guard from goose
+        // Compaction guard from goose still refuses
         fake.set_export_data(
             sid,
             json!({
@@ -7567,16 +7505,16 @@ mod tests {
         );
         session
             .on_msg(SessionMsg::Revert {
-                dir: RevertDir::Undo { confirm: false },
+                dir: RevertDir::Undo,
                 viewer_id: 1,
                 viewer,
                 is_honk_aware: true,
-                id: json!(3),
+                id: json!(2),
             })
             .await;
-        let r3 = recv_rpc_frame(&mut v_rx).await;
+        let r2 = recv_rpc_frame(&mut v_rx).await;
         assert!(
-            r3["error"]["message"]
+            r2["error"]["message"]
                 .as_str()
                 .unwrap()
                 .contains("compaction")
@@ -7603,7 +7541,7 @@ mod tests {
                 ]
             }),
         );
-        // First call (dryRun) gets transient active_run, second succeeds.
+        // First call gets transient active_run, second succeeds.
         fake.script_trash_turn_error(json!({
             "code": -32600,
             "message": "session has an active run",
@@ -7616,7 +7554,7 @@ mod tests {
 
         session
             .on_msg(SessionMsg::Revert {
-                dir: RevertDir::Undo { confirm: false },
+                dir: RevertDir::Undo,
                 viewer_id: 1,
                 viewer,
                 is_honk_aware: true,
@@ -7626,6 +7564,190 @@ mod tests {
         let r = recv_rpc_frame(&mut v_rx).await;
         assert!(r.get("result").is_some(), "expected retry to succeed: {r}");
         assert_eq!(r["result"]["messageId"], "msg_honk_p1");
+    }
+
+    #[tokio::test]
+    async fn test_undo_kickoff_edge_cases_and_sender_labels_and_direct_goose_redo_guard() {
+        let sid = "ses_undo_edges";
+        let (mut session, _d, fake) = create_test_session(sid, ActorState::Live).await;
+        enable_trash_capability(&session);
+        fake.set_conversation_trash_version(Some(1));
+
+        // 1. Kickoff without msg_honk_ prefix, wake kickoff, and legacy final_output nudge (skipped).
+        fake.set_export_data(
+            sid,
+            json!({
+                "conversation": [
+                    {
+                        "id": "goose_custom_1",
+                        "role": "user",
+                        "created": 1000,
+                        "content": [{"type": "text", "text": "You are goose session abc"}],
+                        "metadata": {"userVisible": true, "agentVisible": true}
+                    },
+                    {
+                        "id": "wake_1",
+                        "role": "user",
+                        "created": 1010,
+                        "content": [{"type": "text", "text": "[sw wake run=1 reason=idle] check status"}],
+                        "metadata": {"userVisible": true, "agentVisible": true}
+                    },
+                    {
+                        "id": "nudge_1",
+                        "role": "user",
+                        "created": 1011,
+                        "content": [{"type": "text", "text": "You MUST call the `final_output` tool NOW with the final output for the user."}],
+                        "metadata": {"userVisible": true, "agentVisible": true}
+                    },
+                    {
+                        "id": "ast_wake",
+                        "role": "assistant",
+                        "created": 1012,
+                        "content": [{"type": "text", "text": "all good"}],
+                        "metadata": {"userVisible": true, "agentVisible": true}
+                    }
+                ]
+            }),
+        );
+
+        let (v_tx, mut v_rx) = tokio::sync::mpsc::channel(10);
+        let viewer = test_viewer_tx(v_tx);
+        session.attach_live(1, viewer.clone(), true);
+
+        // Undo skips final_output nudge and targets wake_1 (returns empty text + sender label)
+        session
+            .on_msg(SessionMsg::Revert {
+                dir: RevertDir::Undo,
+                viewer_id: 1,
+                viewer: viewer.clone(),
+                is_honk_aware: true,
+                id: json!(1),
+            })
+            .await;
+        let r1 = recv_rpc_frame(&mut v_rx).await;
+        assert_eq!(r1["result"]["messageId"], "wake_1");
+        assert_eq!(r1["result"]["text"], "");
+        assert_eq!(r1["result"]["sender"], "wake: idle");
+
+        // Undo non-msg_honk_ goose-written kickoff -> returns empty text + sender "goose"
+        session
+            .on_msg(SessionMsg::Revert {
+                dir: RevertDir::Undo,
+                viewer_id: 1,
+                viewer: viewer.clone(),
+                is_honk_aware: true,
+                id: json!(2),
+            })
+            .await;
+        let r2 = recv_rpc_frame(&mut v_rx).await;
+        assert_eq!(r2["result"]["messageId"], "goose_custom_1");
+        assert_eq!(r2["result"]["text"], "");
+        assert_eq!(r2["result"]["sender"], "goose");
+
+        // 2. Direct-to-goose message (bypassing honkd) invalidates /redo via redo_tail_id guard
+        fake.set_export_data(
+            sid,
+            json!({
+                "conversation": [
+                    {
+                        "id": "direct_goose_msg",
+                        "role": "user",
+                        "created": 2000,
+                        "content": [{"type": "text", "text": "sent directly to goose"}],
+                        "metadata": {"userVisible": true, "agentVisible": true}
+                    }
+                ]
+            }),
+        );
+        session
+            .on_msg(SessionMsg::Revert {
+                dir: RevertDir::Redo,
+                viewer_id: 1,
+                viewer: viewer.clone(),
+                is_honk_aware: true,
+                id: json!(3),
+            })
+            .await;
+        let r3 = recv_rpc_frame(&mut v_rx).await;
+        assert!(
+            r3["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("new messages arrived")
+        );
+
+        // 3. Steer clears redo_batches + redo_tail_id
+        session
+            .on_msg(SessionMsg::Revert {
+                dir: RevertDir::Undo,
+                viewer_id: 1,
+                viewer: viewer.clone(),
+                is_honk_aware: true,
+                id: json!(4),
+            })
+            .await;
+        let _r4 = recv_rpc_frame(&mut v_rx).await;
+        assert!(
+            session
+                .state_store
+                .lock()
+                .await
+                .state()
+                .redo_batches
+                .contains_key(sid)
+        );
+
+        session
+            .on_msg(SessionMsg::Steer {
+                viewer_id: 1,
+                viewer: viewer.clone(),
+                id: json!(5),
+                params: json!({
+                    "sessionId": sid,
+                    "prompt": [{"type": "text", "text": "a steer"}]
+                }),
+            })
+            .await;
+        {
+            let s = session.state_store.lock().await;
+            assert!(!s.state().redo_batches.contains_key(sid));
+            assert!(!s.state().redo_tail_id.contains_key(sid));
+        }
+        session.turn.steers.clear();
+        session.pending_requests.clear();
+
+        // 4. Id-less last kickoff returns "nothing to undo" rather than targeting an older turn
+        fake.set_export_data(
+            sid,
+            json!({
+                "conversation": [
+                    {
+                        "id": "older_ok",
+                        "role": "user",
+                        "created": 3000,
+                        "content": [{"type": "text", "text": "older"}],
+                        "metadata": {"userVisible": true, "agentVisible": true}
+                    },
+                    {
+                        "role": "user",
+                        "created": 3001,
+                        "content": [{"type": "text", "text": "missing id"}],
+                        "metadata": {"userVisible": true, "agentVisible": true}
+                    }
+                ]
+            }),
+        );
+        session
+            .on_msg(SessionMsg::Revert {
+                dir: RevertDir::Undo,
+                viewer_id: 1,
+                viewer,
+                is_honk_aware: true,
+                id: json!(6),
+            })
+            .await;
+        let r6 = recv_rpc_frame(&mut v_rx).await;
+        assert_eq!(r6["error"]["message"], "nothing to undo");
     }
 
     #[tokio::test]

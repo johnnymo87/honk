@@ -211,7 +211,7 @@ pub(crate) struct InflightSteer {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingRevertReq {
-    Undo { confirm: bool },
+    Undo,
     Redo,
     TrashList,
     TrashRestore { batch_id: String },
