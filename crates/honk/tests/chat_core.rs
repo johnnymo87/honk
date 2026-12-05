@@ -6376,6 +6376,7 @@ fn test_undo_success_returned_notice() {
         "undid 1 turn; files are not restored. /redo restores until the next prompt."
     );
     assert_eq!(notice.returned_text.as_deref(), Some("my previous prompt"));
+    assert!(notice.note_composer_refill);
 
     // Also test plural turns formatting
     let effs2 = core.handle(Input::Line("/undo".into()));
@@ -6411,6 +6412,36 @@ fn test_undo_success_returned_notice() {
         "undid 2 turns; files are not restored. /redo restores until the next prompt."
     );
     assert_eq!(notice2.returned_text.as_deref(), Some("another prompt"));
+    assert!(notice2.note_composer_refill);
+
+    // Empty text: no composer refill note
+    let effs3 = core.handle(Input::Line("/undo".into()));
+    let req_id3 = effs3
+        .iter()
+        .find_map(|e| match e {
+            Effect::Request { id, method, .. } if method == "_honk/undo" => Some(*id),
+            _ => None,
+        })
+        .expect("should send _honk/undo request");
+    let resp3 = json!({
+        "jsonrpc": "2.0",
+        "id": req_id3,
+        "result": {
+            "turns": 1,
+            "text": "",
+            "messageId": "msg_honk_789"
+        }
+    });
+    let resp_effs3 = core.handle(Input::Frame(resp3));
+    let notice3 = resp_effs3
+        .iter()
+        .find_map(|e| match e {
+            Effect::Notice(n) => Some(n),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!notice3.note_composer_refill);
+    assert_eq!(notice3.returned_text.as_deref(), Some(""));
 }
 
 #[test]

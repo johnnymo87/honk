@@ -2201,23 +2201,7 @@ fn render_notice(block: &Block, width: u16) -> Vec<Line<'static>> {
         Span::styled("[honk] ".to_string(), prefix_style),
         Span::styled(block.text.clone(), text_style),
     ];
-    let mut out = wrap_line(Line::from(spans), width as usize);
-    if let Some(Notice {
-        returned_text: Some(ref returned),
-        ..
-    }) = block.notice
-    {
-        for l in returned.lines() {
-            out.extend(wrap_line(
-                Line::from(Span::styled(
-                    format!("  {}", l),
-                    Style::default().add_modifier(Modifier::DIM),
-                )),
-                width as usize,
-            ));
-        }
-    }
-    out
+    wrap_line(Line::from(spans), width as usize)
 }
 
 #[derive(Clone, Debug, PartialEq)]

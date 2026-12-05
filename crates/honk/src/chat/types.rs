@@ -27,6 +27,8 @@ pub struct Notice {
     pub text: String,
     pub returned_text: Option<String>,
     pub returned_clear: Option<String>,
+    /// When true, `App` appends whether `returned_text` was loaded into the composer.
+    pub note_composer_refill: bool,
 }
 
 impl Notice {
@@ -36,6 +38,7 @@ impl Notice {
             text: text.into(),
             returned_text: None,
             returned_clear: None,
+            note_composer_refill: false,
         }
     }
 
@@ -45,6 +48,7 @@ impl Notice {
             text: text.into(),
             returned_text: None,
             returned_clear: None,
+            note_composer_refill: false,
         }
     }
 
@@ -54,6 +58,7 @@ impl Notice {
             text: text.into(),
             returned_text: None,
             returned_clear: None,
+            note_composer_refill: false,
         }
     }
 
@@ -63,7 +68,13 @@ impl Notice {
             text: text.into(),
             returned_text: Some(returned.into()),
             returned_clear: None,
+            note_composer_refill: false,
         }
+    }
+
+    pub fn with_composer_note(mut self) -> Self {
+        self.note_composer_refill = true;
+        self
     }
 
     pub fn returned_clear(text: impl Into<String>, clear: impl Into<String>) -> Self {
@@ -72,6 +83,7 @@ impl Notice {
             text: text.into(),
             returned_text: None,
             returned_clear: Some(clear.into()),
+            note_composer_refill: false,
         }
     }
 }
