@@ -940,7 +940,7 @@ impl ChatCore {
         effects: &mut Vec<Effect>,
     ) {
         let op = match &req {
-            super::types::PendingRevertReq::Undo { .. } => "undo",
+            super::types::PendingRevertReq::Undo => "undo",
             super::types::PendingRevertReq::Redo => "redo",
             super::types::PendingRevertReq::TrashList => "trash",
             super::types::PendingRevertReq::TrashRestore { .. } => "trash restore",
@@ -957,7 +957,7 @@ impl ChatCore {
 
         let result = frame.get("result").unwrap_or(&Value::Null);
         match req {
-            super::types::PendingRevertReq::Undo { .. } => {
+            super::types::PendingRevertReq::Undo => {
                 let turns = result.get("turns").and_then(Value::as_u64).unwrap_or(1);
                 let row_count = result.get("rowCount").and_then(Value::as_u64).unwrap_or(0);
                 let steer_count = result
@@ -968,7 +968,20 @@ impl ChatCore {
                     .get("laterTurnCount")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let text = result.get("text").and_then(Value::as_str).unwrap_or("");
+                let sender = result
+                    .get("sender")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let raw_text = result.get("text").and_then(Value::as_str).unwrap_or("");
+                let composer_text = if raw_text.starts_with('/') {
+                    format!("/{raw_text}")
+                } else {
+                    raw_text.to_string()
+                };
+                let sender_prefix = match sender {
+                    Some(s) => format!("{s}, "),
+                    None => String::new(),
+                };
                 let steer_suffix = if steer_count > 0 {
                     let ss = if steer_count == 1 { "" } else { "s" };
                     format!(", {steer_count} steer{ss}")
@@ -978,21 +991,21 @@ impl ChatCore {
                 let msg = if later_turn_count > 0 {
                     let ls = if later_turn_count == 1 { "" } else { "s" };
                     format!(
-                        "undid 1 turn ({row_count} msgs{steer_suffix}); kept {later_turn_count} later turn{ls}. Files are not restored; /redo restores."
+                        "undid 1 turn ({sender_prefix}{row_count} msgs{steer_suffix}); kept {later_turn_count} later turn{ls}. Files are not restored; /redo restores."
                     )
                 } else if row_count > 0 {
                     format!(
-                        "undid 1 turn ({row_count} msgs{steer_suffix}); files are not restored. /redo restores."
+                        "undid 1 turn ({sender_prefix}{row_count} msgs{steer_suffix}); files are not restored. /redo restores."
                     )
                 } else {
                     let s = if turns == 1 { "" } else { "s" };
                     format!("undid {turns} turn{s}; files are not restored. /redo restores.")
                 };
-                self.undone_prompts.push(text.to_string());
-                let notice = if text.is_empty() {
-                    Notice::returned(msg, text)
+                self.undone_prompts.push(composer_text.clone());
+                let notice = if composer_text.is_empty() {
+                    Notice::returned(msg, composer_text)
                 } else {
-                    Notice::returned(msg, text).with_composer_note()
+                    Notice::returned(msg, composer_text).with_composer_note()
                 };
                 effects.push(Effect::Notice(notice));
             }

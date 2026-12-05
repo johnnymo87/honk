@@ -725,11 +725,7 @@ impl App {
             cmd if cmd == "compact" || cmd.starts_with("compact ") => {
                 let _ = self.cmd_tx.send(UiCommand::Line(format!("/{cmd}")));
             }
-            cmd if cmd == "undo"
-                || cmd.starts_with("undo ")
-                || cmd == "undo!"
-                || cmd.starts_with("undo! ") =>
-            {
+            cmd if cmd == "undo" || cmd.starts_with("undo ") => {
                 let _ = self.cmd_tx.send(UiCommand::Line(format!("/{cmd}")));
             }
             cmd if cmd == "redo" || cmd.starts_with("redo ") => {

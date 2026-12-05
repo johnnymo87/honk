@@ -282,23 +282,22 @@ When creating a new session with `honk chat --new`:
 
 ---
 
-## Undo and Redo (`/undo`, `/redo`)
+## Undo, Redo, and Trash (`/undo`, `/redo`, `/trash`)
 
-`honk chat` supports rewinding conversation turns via `/undo` and restoring them via `/redo` (also available via `:undo` and `:redo` in command mode):
+`honk chat` supports soft-deleting conversation turns via `/undo`, restoring them via `/redo`, and browsing/restoring older soft-deleted turns via `/trash` (also available via `:undo`, `:redo`, and `:trash` in command mode):
 
-- **Soft revert & multi-view hiding**: Running `/undo` hides the undone turn in every attached `honk chat` viewer (as well as tail views). `honkd` writes a new log generation and broadcasts `_honk/reset` followed by log replay, immediately updating all viewers without needing client-side transcript filtering.
-- **Composer recall**: On a successful undo, the undone prompt text is placed back into the composer if the composer is currently empty, allowing you to easily edit and re-submit your prompt.
-- **`/redo` restores until the next prompt**: An undone turn is preserved in a sidecar and can be brought back with `/redo`. However, the revert is soft: as soon as the next prompt reaches the session from **anyone** (a prompt typed in `honk chat`, an incoming reply typed in its pigeon channel, a stall-watch wake, or a swarm message), `honkd` commits the truncation upstream, deletes the redo sidecar, and permanently drops the undone turns.
-- **Undo stops**: Only your own human prompts serve as undo stops. Automated prompts (such as stall-watch coordinator wakes, swarm messages, or prompts that goose writes itself) are skipped and are undone or restored together with the human prompt they follow.
-- **Slash commands are not stops**: Slash commands (such as `/compact`, `/mcp`, `/turns`, etc.) run as client actions rather than session prompts and do not create undo stops.
-- **Busy state refusal**: Both `/undo` and `/redo` require the session to be idle. They are refused locally (and by `honkd`) while a turn is actively running, a prompt is in flight, a permission request is awaiting answer, or lines are queued or held.
-- **Compaction guard**: You cannot undo past a compaction. If a manual or automatic compaction occurred at or after the target prompt, undo is refused.
+- **Single-turn soft delete**: Running `/undo` moves the most recent turn (the last incoming message—whether yours, a swarm message, a wake, or an injected prompt—and the agent's response to it) into goose's `message_trash` table (retained for 7 days by default; never hard-deleted). `honkd` rebuilds the log generation and broadcasts `_honk/reset` followed by log replay, immediately updating all attached viewers. Repeated `/undo` calls walk back one turn at a time.
+- **Composer recall**: When the undone turn was a human prompt, its text is placed back into the composer if the composer is currently empty (leading `/` is escaped as `//`). Non-human turns (swarm messages, wakes, goose-written prompts) are not loaded into the composer, and the notice shows the sender label.
+- **`/redo` restores until any new message arrives**: `/redo` restores the most recently undone turn, one at a time, as long as no new message (from anyone) has arrived since the undo. Once any new message arrives (human prompt, swarm message, wake, steer, or `/compact`), `/redo` is cleared—but undone turns remain recoverable in `/trash`.
+- **`/trash` and `/trash restore <N|batchId>`**: Lists soft-deleted turns for the session and restores a chosen batch back into the conversation.
+- **Busy state refusal**: `/undo`, `/redo`, and `/trash restore` require the session to be idle. They are refused locally (and by `honkd`) while a turn is actively running ("cancel (Esc), then /undo"), a prompt is in flight, a permission request is awaiting answer, or lines are queued or held.
+- **Compaction guard**: You cannot undo or restore past a compaction.
 - **Files are not restored**: `/undo` and `/redo` rewrite session conversation history and model context only. Any files created, modified, or deleted by tools during the undone turns remain unchanged on the filesystem.
-- **Patched goose requirement**: Undo requires `honkd` connected to a goose instance advertising the `truncateFromMessage` capability flag (goose `patched-1.54.0.10` or later).
+- **Patched goose requirement**: Safe undo requires `honkd` connected to a goose instance advertising `agentCapabilities._meta.goose.conversationTrash >= 1` (`patched-1.61.1.5` or later). On older goose builds, `/undo` and `/redo` are disabled rather than falling back to hard-delete.
 - **Wire protocol**:
-  - `_honk/undo {sessionId}`: Returns `{ "turns": <count>, "text": "<target prompt text>", "messageId": "<target id>" }`.
-  - `_honk/redo {sessionId}`: Returns `{ "restored": <count>, "cleared": <bool> }` where `cleared` is true when all undone turns have been restored and no further redo state remains.
-  - `_honk/notice {sessionId, level, message}`: Ephemeral notification sent to honk-aware viewers (not logged in the session log), such as warning when a revert commit could not be made permanent upstream before prompt post.
+  - `_honk/undo {sessionId}`: Returns `{ "batchId", "turns": 1, "rowCount", "text", "messageId", "steerCount", "laterTurnCount", "sender"? }`.
+  - `_honk/redo {sessionId}`: Returns `{ "restored": 1, "rowCount", "skipped", "cleared", "batchId", "laterTurnsExist" }`.
+  - `_honk/trash/list {sessionId, includeRestored?}` and `_honk/trash/restore {sessionId, batchId}`.
 
 ### `_honk/oneshot`
 
