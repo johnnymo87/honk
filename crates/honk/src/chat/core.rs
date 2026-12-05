@@ -60,6 +60,7 @@ pub struct ChatCore {
     pub(crate) pending_model_chain: Option<PendingModelChain>,
     pub(crate) pending_revert_reqs: HashMap<u64, super::types::PendingRevertReq>,
     pub(crate) undone_prompts: Vec<String>,
+    pub(crate) last_trash_batches: Vec<String>,
 }
 
 impl ChatCore {
@@ -122,6 +123,7 @@ impl ChatCore {
             pending_model_chain: None,
             pending_revert_reqs: HashMap::new(),
             undone_prompts: Vec::new(),
+            last_trash_batches: Vec::new(),
         }
     }
 
@@ -937,9 +939,11 @@ impl ChatCore {
         frame: &Value,
         effects: &mut Vec<Effect>,
     ) {
-        let op = match req {
-            super::types::PendingRevertReq::Undo => "undo",
+        let op = match &req {
+            super::types::PendingRevertReq::Undo { .. } => "undo",
             super::types::PendingRevertReq::Redo => "redo",
+            super::types::PendingRevertReq::TrashList => "trash",
+            super::types::PendingRevertReq::TrashRestore { .. } => "trash restore",
         };
 
         if let Some(err) = frame.get("error") {
@@ -953,13 +957,37 @@ impl ChatCore {
 
         let result = frame.get("result").unwrap_or(&Value::Null);
         match req {
-            super::types::PendingRevertReq::Undo => {
+            super::types::PendingRevertReq::Undo { .. } => {
                 let turns = result.get("turns").and_then(Value::as_u64).unwrap_or(1);
+                let row_count = result.get("rowCount").and_then(Value::as_u64).unwrap_or(0);
+                let steer_count = result
+                    .get("steerCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let later_turn_count = result
+                    .get("laterTurnCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 let text = result.get("text").and_then(Value::as_str).unwrap_or("");
-                let s = if turns == 1 { "" } else { "s" };
-                let msg = format!(
-                    "undid {turns} turn{s}; files are not restored. /redo restores until the next prompt."
-                );
+                let steer_suffix = if steer_count > 0 {
+                    let ss = if steer_count == 1 { "" } else { "s" };
+                    format!(", {steer_count} steer{ss}")
+                } else {
+                    String::new()
+                };
+                let msg = if later_turn_count > 0 {
+                    let ls = if later_turn_count == 1 { "" } else { "s" };
+                    format!(
+                        "undid 1 turn ({row_count} msgs{steer_suffix}); kept {later_turn_count} later turn{ls}. Files are not restored; /redo restores."
+                    )
+                } else if row_count > 0 {
+                    format!(
+                        "undid 1 turn ({row_count} msgs{steer_suffix}); files are not restored. /redo restores."
+                    )
+                } else {
+                    let s = if turns == 1 { "" } else { "s" };
+                    format!("undid {turns} turn{s}; files are not restored. /redo restores.")
+                };
                 self.undone_prompts.push(text.to_string());
                 let notice = if text.is_empty() {
                     Notice::returned(msg, text)
@@ -974,11 +1002,20 @@ impl ChatCore {
                     .get("cleared")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let later_turns_exist = result
+                    .get("laterTurnsExist")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let s = if restored == 1 { "" } else { "s" };
-                let msg = if cleared {
-                    format!("restored {restored} turn{s} — nothing left to redo")
+                let base = if later_turns_exist {
+                    format!("restored {restored} turn{s} in place (later turns did not see it)")
                 } else {
                     format!("restored {restored} turn{s}")
+                };
+                let msg = if cleared {
+                    format!("{base} — nothing left to redo")
+                } else {
+                    base
                 };
                 let clear_candidate = self.undone_prompts.pop();
                 if cleared {
@@ -989,6 +1026,52 @@ impl ChatCore {
                 } else {
                     effects.push(Effect::Notice(Notice::info(msg)));
                 }
+            }
+            super::types::PendingRevertReq::TrashList => {
+                let batches = result
+                    .get("batches")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                self.last_trash_batches = batches
+                    .iter()
+                    .filter_map(|b| b.get("batchId").and_then(Value::as_str).map(String::from))
+                    .collect();
+                if batches.is_empty() {
+                    effects.push(Effect::Notice(Notice::info("trash is empty")));
+                } else {
+                    let mut lines = Vec::with_capacity(batches.len() + 2);
+                    lines.push(format!("trash ({}):", batches.len()));
+                    for (i, b) in batches.iter().enumerate() {
+                        let bid = b.get("batchId").and_then(Value::as_str).unwrap_or("?");
+                        let reason = b.get("reason").and_then(Value::as_str).unwrap_or("?");
+                        let rows = b.get("rowCount").and_then(Value::as_u64).unwrap_or(0);
+                        let label: String = b
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .replace('\n', " ")
+                            .chars()
+                            .take(60)
+                            .collect();
+                        lines.push(format!(
+                            "  [{}] {bid}  {reason} ({rows} msgs)  {label}",
+                            i + 1
+                        ));
+                    }
+                    lines.push("use /trash restore <N|batchId> to restore".to_string());
+                    effects.push(Effect::Notice(Notice::info(lines.join("\n"))));
+                }
+            }
+            super::types::PendingRevertReq::TrashRestore { batch_id } => {
+                let restored = result.get("restored").and_then(Value::as_u64).unwrap_or(0);
+                let skipped = result.get("skipped").and_then(Value::as_u64).unwrap_or(0);
+                let msg = if skipped > 0 {
+                    format!("restored trash batch {batch_id} ({restored} msgs, {skipped} skipped)")
+                } else {
+                    format!("restored trash batch {batch_id} ({restored} msgs)")
+                };
+                effects.push(Effect::Notice(Notice::info(msg)));
             }
         }
     }

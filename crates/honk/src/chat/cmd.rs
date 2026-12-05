@@ -6,7 +6,7 @@ impl ChatCore {
     pub(crate) fn handle_command(&mut self, line: &str, effects: &mut Vec<Effect>) -> bool {
         let trimmed = line.trim();
         if trimmed == "/help" {
-            let help = "commands:\n  /help       - show this help\n  /quit       - detach and exit (session continues)\n  /cancel     - interrupt current turn (if own)\n  /cancel!    - cancel current turn regardless of owner\n  /drop       - discard locally queued messages\n  /approve    - approve oldest pending permission request\n  /turns      - set or clear turn cap (/turns N or /turns off)\n  /compact    - compact session context\n  /undo       - hide the last turn (files are not restored; /redo brings it back until the next prompt)\n  /redo       - restore the last undone turn (until the next prompt arrives)\n  /model [id] - switch model (/model <id>) or open model picker (/model, ctrl+x m; cycle with F2/shift+F2)\n  /mcp        - MCP servers: /mcp list, /mcp enable <names>, /mcp disable <names>; servers marked ! need a trailing ! to confirm (/mcp enable slack!); honkd decides which via --mcp-no-confirm\n  /quote      - quote the replies since your last prompt into the composer, trimmed by the default model to what needs you (Ctrl-C cancels the trim); add notes after a newline, after `-- `, or pre-typed in the composer with `:quote --` to guide selection (floor, not ceiling) and prefill answers\n  /quote N    - the same for the last N replies (use it when you already replied)\n  /quote prev - the same for the replies since your previous prompt (the one before your last)\n  :quote more - append replies that arrived after the last /quote to the end of the composer without touching existing text (trimmed by default; `:quote more full` for every line)\n  /quote full - any of the above untrimmed, every line, no model: /quote full, /quote full N, /quote full prev, :quote more full (/quote all is the same); zm toggles a maximized composer\n  /yank       - copy the latest assistant message to the clipboard (OSC 52)\n  /id         - copy the current goose session id to the clipboard (OSC 52; also zi in normal mode or :id)\n  //text      - send literal '/text' as a prompt\nkeys:\n  insert mode - Enter inserts a newline; Ctrl-C leaves insert mode (with text), unmaximizes (empty + maximized), or interrupts\n  normal mode - Enter submits; zm toggles a maximized composer (emptying or Ctrl-C clears any draft and unmaximizes without interrupting); zi copies the goose session id";
+            let help = "commands:\n  /help       - show this help\n  /quit       - detach and exit (session continues)\n  /cancel     - interrupt current turn (if own)\n  /cancel!    - cancel current turn regardless of owner\n  /drop       - discard locally queued messages\n  /approve    - approve oldest pending permission request\n  /turns      - set or clear turn cap (/turns N or /turns off)\n  /compact    - compact session context\n  /undo       - soft-delete your last prompt and its reply (keeps later swarm/wake turns; /undo! confirms non-human steers)\n  /redo       - restore the last undone turn in place\n  /trash      - list soft-deleted turns (/trash, /trash restore <N|batchId>)\n  /model [id] - switch model (/model <id>) or open model picker (/model, ctrl+x m; cycle with F2/shift+F2)\n  /mcp        - MCP servers: /mcp list, /mcp enable <names>, /mcp disable <names>; servers marked ! need a trailing ! to confirm (/mcp enable slack!); honkd decides which via --mcp-no-confirm\n  /quote      - quote the replies since your last prompt into the composer, trimmed by the default model to what needs you (Ctrl-C cancels the trim); add notes after a newline, after `-- `, or pre-typed in the composer with `:quote --` to guide selection (floor, not ceiling) and prefill answers\n  /quote N    - the same for the last N replies (use it when you already replied)\n  /quote prev - the same for the replies since your previous prompt (the one before your last)\n  :quote more - append replies that arrived after the last /quote to the end of the composer without touching existing text (trimmed by default; `:quote more full` for every line)\n  /quote full - any of the above untrimmed, every line, no model: /quote full, /quote full N, /quote full prev, :quote more full (/quote all is the same); zm toggles a maximized composer\n  /yank       - copy the latest assistant message to the clipboard (OSC 52)\n  /id         - copy the current goose session id to the clipboard (OSC 52; also zi in normal mode or :id)\n  //text      - send literal '/text' as a prompt\nkeys:\n  insert mode - Enter inserts a newline; Ctrl-C leaves insert mode (with text), unmaximizes (empty + maximized), or interrupts\n  normal mode - Enter submits; zm toggles a maximized composer (emptying or Ctrl-C clears any draft and unmaximizes without interrupting); zi copies the goose session id";
             effects.push(Effect::Notice(Notice::info(help)));
             return true;
         }
@@ -108,13 +108,29 @@ impl ChatCore {
             return true;
         }
 
+        if trimmed == "/undo!" || trimmed.starts_with("/undo! ") {
+            let arg = trimmed.strip_prefix("/undo!").unwrap().trim();
+            if !arg.is_empty() {
+                effects.push(Effect::Notice(Notice::warning("/undo! takes no arguments")));
+                return true;
+            }
+            self.dispatch_revert(
+                super::types::PendingRevertReq::Undo { confirm: true },
+                effects,
+            );
+            return true;
+        }
+
         if trimmed == "/undo" || trimmed.starts_with("/undo ") {
             let arg = trimmed.strip_prefix("/undo").unwrap().trim();
             if !arg.is_empty() {
                 effects.push(Effect::Notice(Notice::warning("/undo takes no arguments")));
                 return true;
             }
-            self.dispatch_revert(super::types::PendingRevertReq::Undo, effects);
+            self.dispatch_revert(
+                super::types::PendingRevertReq::Undo { confirm: false },
+                effects,
+            );
             return true;
         }
 
@@ -125,6 +141,43 @@ impl ChatCore {
                 return true;
             }
             self.dispatch_revert(super::types::PendingRevertReq::Redo, effects);
+            return true;
+        }
+
+        if trimmed == "/trash" || trimmed.starts_with("/trash ") {
+            let arg = trimmed.strip_prefix("/trash").unwrap().trim();
+            if arg.is_empty() || arg == "list" {
+                self.dispatch_revert(super::types::PendingRevertReq::TrashList, effects);
+                return true;
+            }
+            if let Some(rest) = arg.strip_prefix("restore") {
+                let target = rest.trim();
+                if target.is_empty() {
+                    effects.push(Effect::Notice(Notice::warning(
+                        "usage: /trash restore <N|batchId>",
+                    )));
+                    return true;
+                }
+                let batch_id = if let Ok(n) = target.parse::<usize>() {
+                    if n == 0 || n > self.last_trash_batches.len() {
+                        effects.push(Effect::Notice(Notice::warning(
+                            "unknown trash index; run /trash to list batches",
+                        )));
+                        return true;
+                    }
+                    self.last_trash_batches[n - 1].clone()
+                } else {
+                    target.to_string()
+                };
+                self.dispatch_revert(
+                    super::types::PendingRevertReq::TrashRestore { batch_id },
+                    effects,
+                );
+                return true;
+            }
+            effects.push(Effect::Notice(Notice::warning(
+                "usage: /trash [list] | /trash restore <N|batchId>",
+            )));
             return true;
         }
 
@@ -266,12 +319,36 @@ impl ChatCore {
     }
 
     fn dispatch_revert(&mut self, kind: super::types::PendingRevertReq, effects: &mut Vec<Effect>) {
-        let (op, method) = match kind {
-            super::types::PendingRevertReq::Undo => ("undo", "_honk/undo"),
-            super::types::PendingRevertReq::Redo => ("redo", "_honk/redo"),
+        let (op, method, params, needs_idle) = match &kind {
+            super::types::PendingRevertReq::Undo { confirm } => {
+                let params = if *confirm {
+                    json!({ "sessionId": self.session_id, "confirm": true })
+                } else {
+                    json!({ "sessionId": self.session_id })
+                };
+                ("undo", "_honk/undo", params, true)
+            }
+            super::types::PendingRevertReq::Redo => (
+                "redo",
+                "_honk/redo",
+                json!({ "sessionId": self.session_id }),
+                true,
+            ),
+            super::types::PendingRevertReq::TrashList => (
+                "trash",
+                "_honk/trash/list",
+                json!({ "sessionId": self.session_id }),
+                false,
+            ),
+            super::types::PendingRevertReq::TrashRestore { batch_id } => (
+                "trash restore",
+                "_honk/trash/restore",
+                json!({ "sessionId": self.session_id, "batchId": batch_id }),
+                true,
+            ),
         };
 
-        if let Some(reason) = self.local_revert_busy_reason(op) {
+        if needs_idle && let Some(reason) = self.local_revert_busy_reason(op) {
             effects.push(Effect::Notice(Notice::warning(reason)));
             return;
         }
@@ -281,7 +358,7 @@ impl ChatCore {
         effects.push(Effect::Request {
             id: req_id,
             method: method.to_string(),
-            params: json!({ "sessionId": self.session_id }),
+            params,
         });
     }
 

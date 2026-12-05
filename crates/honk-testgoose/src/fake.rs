@@ -183,9 +183,27 @@ struct FakeGooseInner {
     extension_add_delay: Mutex<Option<Duration>>,
     truncate_error: Mutex<Option<Value>>,
     truncate_found: Mutex<Option<bool>>,
+    conversation_trash_version: Mutex<Option<u64>>,
+    trash_batches: Mutex<HashMap<String, Vec<FakeTrashBatch>>>,
+    next_trash_num: AtomicU64,
+    trash_turn_errors: Mutex<VecDeque<Value>>,
+    restore_trash_errors: Mutex<VecDeque<Value>>,
     set_config_option_error: Mutex<Option<Value>>,
     set_config_option_delay: Mutex<Option<Duration>>,
     set_config_option_result: Mutex<Option<Value>>,
+}
+
+#[derive(Clone, Debug)]
+struct FakeTrashBatch {
+    batch_id: String,
+    reason: String,
+    first_message_id: Option<String>,
+    label: String,
+    deleted_at_ms: i64,
+    restored_at_ms: Option<i64>,
+    expires_at_ms: i64,
+    /// `(original_index_in_conversation, message_json)`
+    messages: Vec<(usize, Value)>,
 }
 
 pub struct FakeGoose {
@@ -255,6 +273,11 @@ impl FakeGoose {
             extension_add_delay: Mutex::new(None),
             truncate_error: Mutex::new(None),
             truncate_found: Mutex::new(None),
+            conversation_trash_version: Mutex::new(None),
+            trash_batches: Mutex::new(HashMap::new()),
+            next_trash_num: AtomicU64::new(1),
+            trash_turn_errors: Mutex::new(VecDeque::new()),
+            restore_trash_errors: Mutex::new(VecDeque::new()),
             set_config_option_error: Mutex::new(None),
             set_config_option_delay: Mutex::new(None),
             set_config_option_result: Mutex::new(None),
@@ -625,6 +648,50 @@ impl FakeGoose {
         *self.state.truncate_found.lock().unwrap() = Some(found);
     }
 
+    pub fn set_conversation_trash_version(&self, version: Option<u64>) {
+        *self.state.conversation_trash_version.lock().unwrap() = version;
+    }
+
+    pub fn script_trash_turn_error(&self, error: Value) {
+        self.state
+            .trash_turn_errors
+            .lock()
+            .unwrap()
+            .push_back(error);
+    }
+
+    pub fn script_restore_trash_error(&self, error: Value) {
+        self.state
+            .restore_trash_errors
+            .lock()
+            .unwrap()
+            .push_back(error);
+    }
+
+    pub fn trash_turn_calls(&self) -> Vec<Value> {
+        let frames = self.state.inbound_frames.lock().unwrap();
+        frames
+            .iter()
+            .filter(|(_, f)| {
+                f.get("method").and_then(Value::as_str)
+                    == Some("_goose/unstable/session/conversation/trash_turn")
+            })
+            .map(|(_, f)| f.clone())
+            .collect()
+    }
+
+    pub fn restore_trash_calls(&self) -> Vec<Value> {
+        let frames = self.state.inbound_frames.lock().unwrap();
+        frames
+            .iter()
+            .filter(|(_, f)| {
+                f.get("method").and_then(Value::as_str)
+                    == Some("_goose/unstable/session/conversation/restore_trash")
+            })
+            .map(|(_, f)| f.clone())
+            .collect()
+    }
+
     pub fn truncate_calls(&self) -> Vec<Value> {
         let frames = self.state.inbound_frames.lock().unwrap();
         frames
@@ -722,6 +789,10 @@ fn method_requires_session(method: &str) -> bool {
             | "_goose/unstable/session/extensions/add"
             | "_goose/unstable/session/extensions/remove"
             | "_goose/unstable/session/conversation/truncate_from_message"
+            | "_goose/unstable/session/conversation/trash_turn"
+            | "_goose/unstable/session/conversation/restore_trash"
+            | "_goose/unstable/session/conversation/list_trash"
+            | "_goose/unstable/session/conversation/get_trash"
     )
 }
 
@@ -801,14 +872,23 @@ async fn handle_post(
             conns.insert(conn_id.clone(), ConnectionState::new());
         }
 
+        let mut agent_caps = json!({
+            "loadSession": true
+        });
+        if let Some(v) = *state.conversation_trash_version.lock().unwrap() {
+            agent_caps["_meta"] = json!({
+                "goose": {
+                    "conversationTrash": v
+                }
+            });
+        }
+
         let resp_json = json!({
             "jsonrpc": "2.0",
             "id": req_id.unwrap_or(json!(1)),
             "result": {
                 "protocolVersion": 1,
-                "agentCapabilities": {
-                    "loadSession": true
-                },
+                "agentCapabilities": agent_caps,
                 "serverInfo": {
                     "name": "fake-goose",
                     "version": "1.54.0"
@@ -1430,6 +1510,201 @@ async fn handle_post(
                             "found": found
                         }
                     })
+                };
+                if let Some(sid) = &target_session {
+                    let stream = conn
+                        .sessions
+                        .entry(sid.clone())
+                        .or_insert_with(StreamState::new);
+                    stream.push_frame(resp, patched, false);
+                } else {
+                    conn.conn_stream.push_frame(resp, patched, false);
+                }
+            }
+            StatusCode::ACCEPTED.into_response()
+        }
+        Some("_goose/unstable/session/conversation/trash_turn") => {
+            let sid = target_session
+                .as_deref()
+                .or_else(|| frame.pointer("/params/sessionId").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            let msg_id = frame
+                .pointer("/params/messageId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let dry_run = frame
+                .pointer("/params/dryRun")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let scripted_err = state.trash_turn_errors.lock().unwrap().pop_front();
+            let resp_body = if let Some(err) = scripted_err {
+                Err(err)
+            } else if sid.is_empty() || msg_id.is_empty() {
+                Err(json!({
+                    "code": -32602,
+                    "message": "sessionId and messageId are required",
+                    "data": { "kind": "invalid_params", "message": "sessionId and messageId are required" }
+                }))
+            } else {
+                fake_trash_turn(&state, &sid, &msg_id, dry_run)
+            };
+
+            let mut conns = state.connections.lock().unwrap();
+            if let Some(conn) = conns.get_mut(&conn_id)
+                && let Some(id) = req_id
+            {
+                let resp = match resp_body {
+                    Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+                    Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err }),
+                };
+                if let Some(sid) = &target_session {
+                    let stream = conn
+                        .sessions
+                        .entry(sid.clone())
+                        .or_insert_with(StreamState::new);
+                    stream.push_frame(resp, patched, false);
+                } else {
+                    conn.conn_stream.push_frame(resp, patched, false);
+                }
+            }
+            StatusCode::ACCEPTED.into_response()
+        }
+        Some("_goose/unstable/session/conversation/restore_trash") => {
+            let sid = target_session
+                .as_deref()
+                .or_else(|| frame.pointer("/params/sessionId").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            let batch_id = frame
+                .pointer("/params/batchId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            let scripted_err = state.restore_trash_errors.lock().unwrap().pop_front();
+            let resp_body = if let Some(err) = scripted_err {
+                Err(err)
+            } else if sid.is_empty() || batch_id.is_empty() {
+                Err(json!({
+                    "code": -32602,
+                    "message": "sessionId and batchId are required",
+                    "data": { "kind": "invalid_params", "message": "sessionId and batchId are required" }
+                }))
+            } else {
+                fake_restore_trash(&state, &sid, &batch_id)
+            };
+
+            let mut conns = state.connections.lock().unwrap();
+            if let Some(conn) = conns.get_mut(&conn_id)
+                && let Some(id) = req_id
+            {
+                let resp = match resp_body {
+                    Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+                    Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err }),
+                };
+                if let Some(sid) = &target_session {
+                    let stream = conn
+                        .sessions
+                        .entry(sid.clone())
+                        .or_insert_with(StreamState::new);
+                    stream.push_frame(resp, patched, false);
+                } else {
+                    conn.conn_stream.push_frame(resp, patched, false);
+                }
+            }
+            StatusCode::ACCEPTED.into_response()
+        }
+        Some("_goose/unstable/session/conversation/list_trash") => {
+            let sid = target_session
+                .as_deref()
+                .or_else(|| frame.pointer("/params/sessionId").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            let include_restored = frame
+                .pointer("/params/includeRestored")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let batches_json: Vec<Value> = {
+                let map = state.trash_batches.lock().unwrap();
+                let mut list: Vec<(usize, &FakeTrashBatch)> = map
+                    .get(&sid)
+                    .map(|v| {
+                        v.iter()
+                            .enumerate()
+                            .filter(|(_, b)| include_restored || b.restored_at_ms.is_none())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                list.sort_by_key(|(idx, b)| {
+                    (std::cmp::Reverse(b.deleted_at_ms), std::cmp::Reverse(*idx))
+                });
+                list.into_iter()
+                    .map(|(_, b)| fake_batch_to_json(b))
+                    .collect()
+            };
+
+            let mut conns = state.connections.lock().unwrap();
+            if let Some(conn) = conns.get_mut(&conn_id)
+                && let Some(id) = req_id
+            {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "batches": batches_json }
+                });
+                if let Some(sid) = &target_session {
+                    let stream = conn
+                        .sessions
+                        .entry(sid.clone())
+                        .or_insert_with(StreamState::new);
+                    stream.push_frame(resp, patched, false);
+                } else {
+                    conn.conn_stream.push_frame(resp, patched, false);
+                }
+            }
+            StatusCode::ACCEPTED.into_response()
+        }
+        Some("_goose/unstable/session/conversation/get_trash") => {
+            let sid = target_session
+                .as_deref()
+                .or_else(|| frame.pointer("/params/sessionId").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            let batch_id = frame
+                .pointer("/params/batchId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            let resp_body = {
+                let map = state.trash_batches.lock().unwrap();
+                match map
+                    .get(&sid)
+                    .and_then(|v| v.iter().find(|b| b.batch_id == batch_id))
+                {
+                    Some(b) => Ok(json!({
+                        "batch": fake_batch_to_json(b),
+                        "messages": b.messages.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>()
+                    })),
+                    None => Err(json!({
+                        "code": -32002,
+                        "message": "trash batch not found",
+                        "data": { "kind": "not_found", "message": "trash batch not found" }
+                    })),
+                }
+            };
+
+            let mut conns = state.connections.lock().unwrap();
+            if let Some(conn) = conns.get_mut(&conn_id)
+                && let Some(id) = req_id
+            {
+                let resp = match resp_body {
+                    Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+                    Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err }),
                 };
                 if let Some(sid) = &target_session {
                     let stream = conn
@@ -2108,4 +2383,293 @@ pub fn turn_failed_error(kind: Option<&str>, message: Option<&str>) -> Value {
         "message": message.unwrap_or("turn failed"),
         "data": data,
     })
+}
+
+fn fake_msg_text(msg: &Value) -> String {
+    let mut text = String::new();
+    if let Some(content) = msg.get("content").and_then(Value::as_array) {
+        for block in content {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(t) = block.get("text").and_then(Value::as_str)
+            {
+                text.push_str(t);
+            }
+        }
+    }
+    text
+}
+
+fn fake_is_tool_response(msg: &Value) -> bool {
+    msg.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("toolResponse"))
+        })
+}
+
+fn fake_is_turn_kickoff(msg: &Value) -> bool {
+    if msg.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    if fake_is_tool_response(msg) {
+        return false;
+    }
+    let user_visible = msg
+        .pointer("/metadata/userVisible")
+        .or_else(|| msg.pointer("/metadata/user_visible"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !user_visible {
+        return false;
+    }
+    if msg.pointer("/metadata/steer").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    if msg
+        .pointer("/metadata/turnContext")
+        .or_else(|| msg.pointer("/metadata/turn_context"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return false;
+    }
+    if msg
+        .pointer("/metadata/compactionSummary")
+        .or_else(|| msg.pointer("/metadata/compaction_summary"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return false;
+    }
+    true
+}
+
+fn fake_batch_to_json(b: &FakeTrashBatch) -> Value {
+    json!({
+        "batchId": b.batch_id,
+        "reason": b.reason,
+        "firstMessageId": b.first_message_id,
+        "label": b.label,
+        "rowCount": b.messages.len(),
+        "deletedAtMs": b.deleted_at_ms,
+        "restoredAtMs": b.restored_at_ms,
+        "expiresAtMs": b.expires_at_ms,
+    })
+}
+
+fn fake_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn fake_trash_turn(
+    state: &FakeGooseInner,
+    sid: &str,
+    msg_id: &str,
+    dry_run: bool,
+) -> Result<Value, Value> {
+    if state.active_runs.lock().unwrap().contains_key(sid) {
+        return Err(json!({
+            "code": -32600,
+            "message": "session has an active run",
+            "data": { "kind": "active_run", "message": "session has an active run" }
+        }));
+    }
+
+    let mut exports = state.export_data.lock().unwrap();
+    let Some(export_val) = exports.get_mut(sid) else {
+        return Err(json!({
+            "code": -32002,
+            "message": "session not found",
+            "data": { "kind": "not_found", "message": "session not found" }
+        }));
+    };
+    let Some(conv) = export_val
+        .get_mut("conversation")
+        .and_then(Value::as_array_mut)
+    else {
+        return Err(json!({
+            "code": -32002,
+            "message": "message not found",
+            "data": { "kind": "not_found", "message": "message not found" }
+        }));
+    };
+
+    let Some(start_idx) = conv
+        .iter()
+        .position(|m| m.get("id").and_then(Value::as_str) == Some(msg_id))
+    else {
+        return Err(json!({
+            "code": -32002,
+            "message": "message not found",
+            "data": { "kind": "not_found", "message": "message not found" }
+        }));
+    };
+
+    if !fake_is_turn_kickoff(&conv[start_idx]) {
+        return Err(json!({
+            "code": -32600,
+            "message": "message is not a turn start",
+            "data": { "kind": "not_turn_start", "message": "message is not a turn start" }
+        }));
+    }
+
+    // Compaction guard: refuse if any row at or after T has compactionSummary or rolling_memory
+    let has_compaction = conv[start_idx..].iter().any(|m| {
+        m.pointer("/metadata/compactionSummary")
+            .or_else(|| m.pointer("/metadata/compaction_summary"))
+            .and_then(Value::as_bool)
+            == Some(true)
+            || m.pointer("/metadata/operations/rolling_memory").is_some()
+    });
+    if has_compaction {
+        return Err(json!({
+            "code": -32600,
+            "message": "cannot trash turn across a compaction",
+            "data": { "kind": "compaction", "message": "cannot trash turn across a compaction" }
+        }));
+    }
+
+    let end_idx = conv[start_idx + 1..]
+        .iter()
+        .position(fake_is_turn_kickoff)
+        .map(|rel| start_idx + 1 + rel)
+        .unwrap_or(conv.len());
+
+    let later_turn_count = conv[end_idx..]
+        .iter()
+        .filter(|m| fake_is_turn_kickoff(m))
+        .count();
+
+    let slice = &conv[start_idx..end_idx];
+    let row_count = slice.len();
+    let kickoff_text = fake_msg_text(&slice[0]);
+    let first_message_id = slice[0]
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(msg_id)
+        .to_string();
+    let last_message_id = slice
+        .last()
+        .and_then(|m| m.get("id").and_then(Value::as_str))
+        .unwrap_or(&first_message_id)
+        .to_string();
+    let steer_texts: Vec<String> = slice
+        .iter()
+        .filter(|m| m.pointer("/metadata/steer").and_then(Value::as_bool) == Some(true))
+        .map(fake_msg_text)
+        .collect();
+    let steer_count = steer_texts.len();
+
+    let batch_id = if dry_run {
+        None
+    } else {
+        let num = state.next_trash_num.fetch_add(1, Ordering::Relaxed);
+        let bid = format!("trash_{num}");
+        let now_ms = fake_now_ms() + num as i64;
+        let label: String = kickoff_text.chars().take(200).collect();
+        let removed: Vec<(usize, Value)> = conv
+            .drain(start_idx..end_idx)
+            .enumerate()
+            .map(|(off, m)| (start_idx + off, m))
+            .collect();
+        let batch = FakeTrashBatch {
+            batch_id: bid.clone(),
+            reason: "undo".to_string(),
+            first_message_id: Some(first_message_id.clone()),
+            label,
+            deleted_at_ms: now_ms,
+            restored_at_ms: None,
+            expires_at_ms: now_ms + 30 * 86_400_000,
+            messages: removed,
+        };
+        state
+            .trash_batches
+            .lock()
+            .unwrap()
+            .entry(sid.to_string())
+            .or_default()
+            .push(batch);
+        Some(bid)
+    };
+
+    Ok(json!({
+        "batchId": batch_id,
+        "rowCount": row_count,
+        "firstMessageId": first_message_id,
+        "lastMessageId": last_message_id,
+        "kickoffText": kickoff_text,
+        "steerCount": steer_count,
+        "steerTexts": steer_texts,
+        "laterTurnCount": later_turn_count,
+    }))
+}
+
+fn fake_restore_trash(state: &FakeGooseInner, sid: &str, batch_id: &str) -> Result<Value, Value> {
+    if state.active_runs.lock().unwrap().contains_key(sid) {
+        return Err(json!({
+            "code": -32600,
+            "message": "session has an active run",
+            "data": { "kind": "active_run", "message": "session has an active run" }
+        }));
+    }
+
+    let mut trash_map = state.trash_batches.lock().unwrap();
+    let Some(batch) = trash_map
+        .get_mut(sid)
+        .and_then(|v| v.iter_mut().find(|b| b.batch_id == batch_id))
+    else {
+        return Err(json!({
+            "code": -32002,
+            "message": "trash batch not found",
+            "data": { "kind": "not_found", "message": "trash batch not found" }
+        }));
+    };
+
+    if batch.restored_at_ms.is_some() {
+        return Err(json!({
+            "code": -32600,
+            "message": "trash batch already restored",
+            "data": { "kind": "already_restored", "message": "trash batch already restored" }
+        }));
+    }
+
+    let mut exports = state.export_data.lock().unwrap();
+    let export_val = exports
+        .entry(sid.to_string())
+        .or_insert_with(|| json!({"conversation": []}));
+    let conv = export_val
+        .get_mut("conversation")
+        .and_then(Value::as_array_mut)
+        .expect("conversation array");
+
+    let existing_ids: HashSet<String> = conv
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str).map(String::from))
+        .collect();
+
+    let mut restored = 0usize;
+    let mut skipped = 0usize;
+    for (orig_idx, msg) in &batch.messages {
+        if let Some(mid) = msg.get("id").and_then(Value::as_str)
+            && existing_ids.contains(mid)
+        {
+            skipped += 1;
+            continue;
+        }
+        let pos = (*orig_idx).min(conv.len());
+        conv.insert(pos, msg.clone());
+        restored += 1;
+    }
+
+    batch.restored_at_ms = Some(fake_now_ms());
+
+    Ok(json!({
+        "restored": restored,
+        "skipped": skipped,
+        "reordered": false,
+    }))
 }

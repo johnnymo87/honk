@@ -725,10 +725,17 @@ impl App {
             cmd if cmd == "compact" || cmd.starts_with("compact ") => {
                 let _ = self.cmd_tx.send(UiCommand::Line(format!("/{cmd}")));
             }
-            cmd if cmd == "undo" || cmd.starts_with("undo ") => {
+            cmd if cmd == "undo"
+                || cmd.starts_with("undo ")
+                || cmd == "undo!"
+                || cmd.starts_with("undo! ") =>
+            {
                 let _ = self.cmd_tx.send(UiCommand::Line(format!("/{cmd}")));
             }
             cmd if cmd == "redo" || cmd.starts_with("redo ") => {
+                let _ = self.cmd_tx.send(UiCommand::Line(format!("/{cmd}")));
+            }
+            cmd if cmd == "trash" || cmd.starts_with("trash ") => {
                 let _ = self.cmd_tx.send(UiCommand::Line(format!("/{cmd}")));
             }
             cmd if cmd == "mcp" || cmd.starts_with("mcp ") => {
@@ -4759,17 +4766,22 @@ mod tests {
             .rposition(|r| r.contains("INSERT") || r.contains("NORMAL"))
             .expect("status bar row");
         let transcript_pane = rows[..status_idx].join("\n");
+        let transcript_flat = rows[..status_idx]
+            .iter()
+            .flat_map(|r| r.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ");
 
         assert!(
             !transcript_pane.contains("quoted line"),
             "undone /quote all prompt leaked into transcript pane:\n{transcript_pane}"
         );
         assert!(
-            transcript_pane.contains("undid 1 turn"),
+            transcript_flat.contains("undid 1 turn"),
             "undo notice was pushed out of transcript pane:\n{transcript_pane}"
         );
         assert!(
-            transcript_pane.contains("Prompt returned to composer."),
+            transcript_flat.contains("Prompt returned to composer."),
             "undo notice should mention composer refill:\n{transcript_pane}"
         );
         assert_eq!(app.get_composer_text(), quote_prompt);
@@ -4805,8 +4817,13 @@ mod tests {
             .rposition(|r| r.contains("INSERT") || r.contains("NORMAL"))
             .expect("status bar row");
         let transcript_pane2 = rows2[..status_idx2].join("\n");
+        let transcript_flat2 = rows2[..status_idx2]
+            .iter()
+            .flat_map(|r| r.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(
-            transcript_pane2
+            transcript_flat2
                 .contains("Composer not empty; undone prompt not loaded (/redo restores it)."),
             "non-empty composer notice should say prompt was not loaded:\n{transcript_pane2}"
         );
