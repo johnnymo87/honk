@@ -961,7 +961,12 @@ impl ChatCore {
                     "undid {turns} turn{s}; files are not restored. /redo restores until the next prompt."
                 );
                 self.undone_prompts.push(text.to_string());
-                effects.push(Effect::Notice(Notice::returned(msg, text)));
+                let notice = if text.is_empty() {
+                    Notice::returned(msg, text)
+                } else {
+                    Notice::returned(msg, text).with_composer_note()
+                };
+                effects.push(Effect::Notice(notice));
             }
             super::types::PendingRevertReq::Redo => {
                 let restored = result.get("restored").and_then(Value::as_u64).unwrap_or(0);

@@ -1224,7 +1224,29 @@ impl App {
         composer::paste(&mut self.composer, &self.event_handler, &text);
     }
 
-    pub fn handle_ui_event(&mut self, event: UiEvent) {
+    pub fn handle_ui_event(&mut self, mut event: UiEvent) {
+        if let UiEvent::Notice(ref mut notice) = event {
+            if let Some(ref text) = notice.returned_text
+                && !text.is_empty()
+            {
+                if self.is_composer_empty() {
+                    self.set_composer_text(text);
+                    self.composer.mode = EditorMode::Insert;
+                    if notice.note_composer_refill {
+                        notice.text.push_str(" Prompt returned to composer.");
+                    }
+                } else if notice.note_composer_refill {
+                    notice.text.push_str(
+                        " Composer not empty; undone prompt not loaded (/redo restores it).",
+                    );
+                }
+            }
+            if let Some(ref text) = notice.returned_clear
+                && self.get_composer_text() == *text
+            {
+                self.set_composer_text("");
+            }
+        }
         self.transcript.apply_ui_event(&event, &mut self.viewport);
         match event {
             UiEvent::Attached { result } => {
@@ -1293,19 +1315,7 @@ impl App {
                 self.activity_clock.observe(&snapshot, Instant::now());
                 self.state_snapshot = Some(snapshot);
             }
-            UiEvent::Notice(notice) => {
-                if let Some(ref text) = notice.returned_text
-                    && self.is_composer_empty()
-                {
-                    self.set_composer_text(text);
-                    self.composer.mode = EditorMode::Insert;
-                }
-                if let Some(ref text) = notice.returned_clear
-                    && self.get_composer_text() == *text
-                {
-                    self.set_composer_text("");
-                }
-            }
+            UiEvent::Notice(_) => {}
             UiEvent::Fatal(err) => {
                 self.fatal_error = Some(err);
                 self.should_quit = true;
@@ -4631,5 +4641,198 @@ mod tests {
             t_back.join("\n")
         );
         assert_eq!(t_back.len(), narrow_height);
+    }
+
+    #[test]
+    fn test_undo_multiline_quote_does_not_echo_prompt_into_transcript_and_shows_notice() {
+        use crate::chat::core::ChatCore;
+        use crate::chat::types::{ChatOpts, Effect, Input};
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_1", cmd_tx);
+        let mut core = ChatCore::new(
+            "ses_1".into(),
+            ChatOpts {
+                crid_seed: 1,
+                idle_timeout: None,
+                max_turns: None,
+            },
+            Instant::now(),
+        );
+        core.handle(Input::Frame(json!({
+            "jsonrpc": "2.0",
+            "method": "_honk/replay_done",
+            "params": { "sessionId": "ses_1", "epoch": 1, "seq": 0 }
+        })));
+
+        let earlier_user = json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "msg_honk_1",
+                    "content": { "type": "text", "text": "earlier prompt" }
+                }
+            }
+        });
+        let earlier_ast = json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "ast_1",
+                    "content": { "type": "text", "text": "earlier reply" }
+                }
+            }
+        });
+
+        let quote_prompt: String = (1..=25)
+            .map(|i| format!("> quoted line {i:02} from /quote all"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let undone_user = json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "msg_honk_2",
+                    "content": { "type": "text", "text": quote_prompt }
+                }
+            }
+        });
+        let undone_ast = json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "ast_2",
+                    "content": { "type": "text", "text": "reply to early quote" }
+                }
+            }
+        });
+
+        app.handle_ui_event(UiEvent::Transcript(earlier_user.clone()));
+        app.handle_ui_event(UiEvent::Transcript(earlier_ast.clone()));
+        app.handle_ui_event(UiEvent::Transcript(undone_user));
+        app.handle_ui_event(UiEvent::Transcript(undone_ast));
+
+        // Drive /undo through ChatCore -> App (reset + replay of kept frames + undo reply).
+        let effs = core.handle(Input::Line("/undo".into()));
+        let req_id = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::Request { id, method, .. } if method == "_honk/undo" => Some(*id),
+                _ => None,
+            })
+            .expect("should send _honk/undo");
+
+        app.handle_ui_event(UiEvent::Transcript(json!({
+            "method": honk_wire::method::RESET,
+            "params": { "sessionId": "ses_1", "epoch": 2 }
+        })));
+        app.handle_ui_event(UiEvent::Transcript(earlier_user));
+        app.handle_ui_event(UiEvent::Transcript(earlier_ast));
+        app.handle_ui_event(UiEvent::Transcript(json!({
+            "method": honk_wire::method::REPLAY_DONE,
+            "params": { "sessionId": "ses_1", "epoch": 2, "seq": 2, "running": false }
+        })));
+
+        let undo_effs = core.handle(Input::Frame(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "turns": 1,
+                "text": quote_prompt,
+                "messageId": "msg_honk_2"
+            }
+        })));
+        for eff in undo_effs {
+            if let Effect::Notice(n) = eff {
+                app.handle_ui_event(UiEvent::Notice(n));
+            }
+        }
+
+        let (rows, _) = render_rows(&mut app, 80, 24);
+        let status_idx = rows
+            .iter()
+            .rposition(|r| r.contains("INSERT") || r.contains("NORMAL"))
+            .expect("status bar row");
+        let transcript_pane = rows[..status_idx].join("\n");
+
+        assert!(
+            !transcript_pane.contains("quoted line"),
+            "undone /quote all prompt leaked into transcript pane:\n{transcript_pane}"
+        );
+        assert!(
+            transcript_pane.contains("undid 1 turn"),
+            "undo notice was pushed out of transcript pane:\n{transcript_pane}"
+        );
+        assert!(
+            transcript_pane.contains("Prompt returned to composer."),
+            "undo notice should mention composer refill:\n{transcript_pane}"
+        );
+        assert_eq!(app.get_composer_text(), quote_prompt);
+
+        // Second undo while composer is already non-empty: must not overwrite composer
+        // and must tell the user how to recover.
+        let effs2 = core.handle(Input::Line("/undo".into()));
+        let req_id2 = effs2
+            .iter()
+            .find_map(|e| match e {
+                Effect::Request { id, method, .. } if method == "_honk/undo" => Some(*id),
+                _ => None,
+            })
+            .expect("should send second _honk/undo");
+        let undo_effs2 = core.handle(Input::Frame(json!({
+            "jsonrpc": "2.0",
+            "id": req_id2,
+            "result": {
+                "turns": 1,
+                "text": "earlier prompt",
+                "messageId": "msg_honk_1"
+            }
+        })));
+        for eff in undo_effs2 {
+            if let Effect::Notice(n) = eff {
+                app.handle_ui_event(UiEvent::Notice(n));
+            }
+        }
+        assert_eq!(app.get_composer_text(), quote_prompt);
+        let (rows2, _) = render_rows(&mut app, 80, 24);
+        let status_idx2 = rows2
+            .iter()
+            .rposition(|r| r.contains("INSERT") || r.contains("NORMAL"))
+            .expect("status bar row");
+        let transcript_pane2 = rows2[..status_idx2].join("\n");
+        assert!(
+            transcript_pane2
+                .contains("Composer not empty; undone prompt not loaded (/redo restores it)."),
+            "non-empty composer notice should say prompt was not loaded:\n{transcript_pane2}"
+        );
+    }
+
+    #[test]
+    fn test_error_returned_notice_renders_prompt_once() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_1", cmd_tx);
+
+        app.handle_ui_event(UiEvent::Notice(Notice::returned(
+            "your message did not run: unique_error_prompt_xyz",
+            "unique_error_prompt_xyz",
+        )));
+
+        let (rows, _) = render_rows(&mut app, 80, 24);
+        let status_idx = rows
+            .iter()
+            .rposition(|r| r.contains("INSERT") || r.contains("NORMAL"))
+            .expect("status bar row");
+        let transcript_pane = rows[..status_idx].join("\n");
+        assert_eq!(
+            transcript_pane.matches("unique_error_prompt_xyz").count(),
+            1,
+            "error notice should render prompt once, not twice:\n{transcript_pane}"
+        );
+        assert_eq!(app.get_composer_text(), "unique_error_prompt_xyz");
     }
 }
