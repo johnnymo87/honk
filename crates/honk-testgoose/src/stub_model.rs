@@ -212,23 +212,28 @@ async fn chat_completions(
     }
 
     // 3. Classify request:
-    // "A request is a turn request when it carries the session's tools array and its
-    // last message is a user or tool message. Turn requests pop the next scripted Turn.
-    // Any other request is auxiliary and gets Text(["ok"])."
+    // A request is a turn request when it carries the session's tools array, its
+    // last message is a user or tool message, and it is not an in-band compaction
+    // summary request (which keeps the session's tools intact to preserve prompt
+    // cache prefix). Turn requests pop the next scripted Turn. Any other request
+    // is auxiliary and gets Text(["ok"]).
     let has_tools = req
         .get("tools")
         .and_then(|t| t.as_array())
         .is_some_and(|a| !a.is_empty());
 
-    let last_role = req
+    let last_msg = req
         .get("messages")
         .and_then(|m| m.as_array())
-        .and_then(|a| a.last())
+        .and_then(|a| a.last());
+
+    let last_role = last_msg
         .and_then(|msg| msg.get("role"))
         .and_then(|r| r.as_str());
 
     let is_user_or_tool = matches!(last_role, Some("user") | Some("tool"));
-    let is_turn_request = has_tools && is_user_or_tool;
+    let is_inband_compaction = last_msg.is_some_and(is_inband_compaction_message);
+    let is_turn_request = has_tools && is_user_or_tool && !is_inband_compaction;
 
     let turn = if is_turn_request {
         state.turn_requests.lock().unwrap().push(req.clone());
@@ -771,9 +776,91 @@ fn build_sse_response(turn: Turn, state: AppState) -> Response {
         .into_response()
 }
 
+const INBAND_COMPACTION_MARKER: &str = "This conversation is being compacted to free up context.";
+
+fn is_inband_compaction_message(msg: &serde_json::Value) -> bool {
+    if msg.get("role").and_then(|r| r.as_str()) != Some("user") {
+        return false;
+    }
+    match msg.get("content") {
+        Some(serde_json::Value::String(s)) => s.contains(INBAND_COMPACTION_MARKER),
+        Some(serde_json::Value::Array(parts)) => parts.iter().any(|part| {
+            part.get("text")
+                .and_then(|t| t.as_str())
+                .is_some_and(|s| s.contains(INBAND_COMPACTION_MARKER))
+        }),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_inband_compaction_classified_as_auxiliary() {
+        let model = StubModel::start().await;
+        model.push([Turn::Text(vec!["resumed".into()])]);
+
+        let client = reqwest::Client::new();
+        let url = format!("{}/v1/chat/completions", model.base_url());
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "shell"}}]);
+
+        let compact_str: serde_json::Value = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "model": "stub-model",
+                "messages": [{"role": "user", "content": format!("{INBAND_COMPACTION_MARKER}\nSummarize.")}],
+                "tools": tools,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(compact_str["choices"][0]["message"]["content"], "ok");
+
+        let compact_parts: serde_json::Value = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "model": "stub-model",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "prefix"},
+                    {"type": "text", "text": INBAND_COMPACTION_MARKER}
+                ]}],
+                "tools": tools,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(compact_parts["choices"][0]["message"]["content"], "ok");
+
+        let resumed: serde_json::Value = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "model": "stub-model",
+                "messages": [{"role": "user", "content": "continue"}],
+                "tools": tools,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resumed["choices"][0]["message"]["content"], "resumed");
+
+        let kinds: Vec<String> = model
+            .classification_log()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(kinds, vec!["auxiliary", "auxiliary", "turn"]);
+    }
 
     #[tokio::test]
     async fn test_stub_model_mints_unique_tool_call_ids() {
