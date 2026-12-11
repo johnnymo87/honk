@@ -257,3 +257,67 @@ fn markdown_link_and_disabled_fallback() {
     assert!(!raw_off.contains("\x1b]8;"));
     assert!(raw_off.contains("accounts.google.com"));
 }
+
+#[test]
+fn tab_and_vs16_emoji_prefixes_align_link_columns_with_rendered_cells() {
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    let mut app = App::new("ses_align", cmd_tx);
+    let u1 = "https://example.com/repo";
+    let u2 = "https://example.com/warn";
+    // Both lines exceed width so they go through the full wrapping path too,
+    // and we also test short lines via early return.
+    let text = format!("origin\t{u1}\n⚠️ {u2}\n");
+    app.handle_ui_event(user_event("u_align", &text));
+
+    let buf = CaptureBuf::default();
+    let backend = HyperlinkBackend::with_fixed_size(
+        buf.clone(),
+        app.link_overlay.clone(),
+        Size::new(84, 20),
+        true,
+    );
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+
+    let segs = extract_osc8_segments(&buf.take());
+    let pairs: Vec<(&str, &str)> = segs
+        .iter()
+        .map(|(_, url, vis)| (url.as_str(), vis.as_str()))
+        .collect();
+    assert_eq!(pairs, vec![(u1, u1), (u2, u2)]);
+}
+
+#[test]
+fn truncated_tool_output_url_does_not_emit_broken_link() {
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    let mut app = App::new("ses_trunc", cmd_tx);
+    app.transcript.tools_expanded = true;
+    app.handle_ui_event(UiEvent::Transcript(json!({
+        "method": "session/update",
+        "params": {
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc1",
+                "title": "shell",
+                "status": "completed",
+                "rawOutput": { "stdout": OAUTH_URL }
+            }
+        }
+    })));
+
+    let buf = CaptureBuf::default();
+    let backend = HyperlinkBackend::with_fixed_size(
+        buf.clone(),
+        app.link_overlay.clone(),
+        Size::new(84, 30),
+        true,
+    );
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+
+    let segs = extract_osc8_segments(&buf.take());
+    assert!(
+        segs.is_empty(),
+        "truncated 200-char tool URL with trailing ellipsis should not emit a broken link: {segs:#?}"
+    );
+}

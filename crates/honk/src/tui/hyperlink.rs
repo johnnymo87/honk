@@ -70,6 +70,17 @@ impl FrameLinks {
         self.cells.fill(None);
     }
 
+    pub fn clear_rect(&mut self, rect: ratatui::layout::Rect) {
+        let y_end = rect.bottom().min(self.height);
+        let x_end = rect.right().min(self.width);
+        for y in rect.y.min(self.height)..y_end {
+            let row_offset = y as usize * self.width as usize;
+            for x in rect.x.min(self.width)..x_end {
+                self.cells[row_offset + x as usize] = None;
+            }
+        }
+    }
+
     pub fn set_row_span(&mut self, y: u16, x_start: u16, x_end: u16, entry: LinkEntry) {
         if y >= self.height || x_start >= x_end {
             return;
@@ -95,6 +106,10 @@ impl FrameLinks {
 }
 
 /// Shared handle connecting `App::draw` (writer) and `HyperlinkBackend` (reader).
+///
+/// Any modal popup rendered over the transcript must clear its covered region
+/// via `FrameLinks::clear_rect` or `FrameLinks::clear_all` so underlying
+/// transcript hyperlinks do not remain clickable through the popup.
 #[derive(Debug, Default, Clone)]
 pub struct LinkOverlay {
     inner: Arc<Mutex<FrameLinks>>,
@@ -157,6 +172,11 @@ fn is_url_terminator(c: char) -> bool {
 /// Nested `http://`/`https://` inside a query string (such as Google OAuth
 /// `scope=https://...` or `redirect_uri=...`) are consumed as part of the outer
 /// URL rather than split into separate links.
+///
+/// Candidates whose raw run ends with `…` (U+2026) are skipped because they
+/// come from display truncation (e.g. `truncate_tool_text`) and would point to
+/// a broken prefix. Pipe `|` is treated as a terminator to avoid bleeding
+/// across Markdown table cell separators.
 pub fn find_urls(text: &str) -> Vec<DetectedUrl> {
     if !text.contains("://") {
         return Vec::new();
@@ -194,6 +214,13 @@ pub fn find_urls(text: &str) -> Vec<DetectedUrl> {
                 break;
             }
             raw_end = start + offset + ch.len_utf8();
+        }
+
+        // Skip URLs that were visibly truncated with an ellipsis (e.g. tool output
+        // capped at 200 chars by `truncate_tool_text`) rather than emitting a broken link.
+        if text[start..raw_end].ends_with('…') {
+            cursor = raw_end;
+            continue;
         }
 
         let mut end = raw_end;

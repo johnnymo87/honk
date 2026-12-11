@@ -841,6 +841,23 @@ struct IndexedUrl {
     url: Arc<str>,
 }
 
+/// Display width as rendered by Ratatui's `Line`/`Span` widget: skips control
+/// graphemes (e.g. `\t`) and measures each remaining grapheme as a unit (e.g.
+/// VS16 emoji like `⚠️`).
+fn ratatui_str_width(s: &str) -> usize {
+    Span::raw(s)
+        .styled_graphemes(Style::default())
+        .map(|g| unicode_width::UnicodeWidthStr::width(g.symbol))
+        .sum()
+}
+
+fn ratatui_spans_width(spans: &[Span<'_>]) -> usize {
+    spans
+        .iter()
+        .map(|s| ratatui_str_width(s.content.as_ref()))
+        .sum()
+}
+
 fn record_links_for_slice(
     row_links: &mut Vec<HyperlinkSpan>,
     plain: &str,
@@ -861,8 +878,8 @@ fn record_links_for_slice(
         }
         let ov_start = b_start.max(u.byte_start);
         let ov_end = b_end.min(u.byte_end);
-        let prefix_w = unicode_width::UnicodeWidthStr::width(&plain[b_start..ov_start]);
-        let seg_w = unicode_width::UnicodeWidthStr::width(&plain[ov_start..ov_end]);
+        let prefix_w = ratatui_str_width(&plain[b_start..ov_start]);
+        let seg_w = ratatui_str_width(&plain[ov_start..ov_end]);
         if seg_w == 0 {
             continue;
         }
@@ -1179,15 +1196,18 @@ fn wrap_line_with_indent_and_links(
         }
 
         if current_width + token.width <= max_width {
-            let b_end = token.byte_start + token.text.len();
-            record_links_for_slice(
-                &mut current_links,
-                &plain,
-                &indexed_urls,
-                token.byte_start,
-                b_end,
-                current_width,
-            );
+            if !indexed_urls.is_empty() {
+                let b_end = token.byte_start + token.text.len();
+                let col_start = ratatui_spans_width(&current_spans);
+                record_links_for_slice(
+                    &mut current_links,
+                    &plain,
+                    &indexed_urls,
+                    token.byte_start,
+                    b_end,
+                    col_start,
+                );
+            }
             current_spans.push(Span::styled(token.text, token.style));
             current_width += token.width;
         } else {
@@ -1208,15 +1228,18 @@ fn wrap_line_with_indent_and_links(
             }
 
             if current_width + token.width <= max_width {
-                let b_end = token.byte_start + token.text.len();
-                record_links_for_slice(
-                    &mut current_links,
-                    &plain,
-                    &indexed_urls,
-                    token.byte_start,
-                    b_end,
-                    current_width,
-                );
+                if !indexed_urls.is_empty() {
+                    let b_end = token.byte_start + token.text.len();
+                    let col_start = ratatui_spans_width(&current_spans);
+                    record_links_for_slice(
+                        &mut current_links,
+                        &plain,
+                        &indexed_urls,
+                        token.byte_start,
+                        b_end,
+                        col_start,
+                    );
+                }
                 current_spans.push(Span::styled(token.text, token.style));
                 current_width += token.width;
             } else {
@@ -1257,16 +1280,21 @@ fn wrap_line_with_indent_and_links(
                         }
                     }
                     if !chunk.is_empty() {
-                        let chunk_byte_end = chunk_byte_start + chunk.len();
-                        record_links_for_slice(
-                            &mut current_links,
-                            &plain,
-                            &indexed_urls,
-                            chunk_byte_start,
-                            chunk_byte_end,
-                            current_width,
-                        );
-                        chunk_byte_start = chunk_byte_end;
+                        if !indexed_urls.is_empty() {
+                            let chunk_byte_end = chunk_byte_start + chunk.len();
+                            let col_start = ratatui_spans_width(&current_spans);
+                            record_links_for_slice(
+                                &mut current_links,
+                                &plain,
+                                &indexed_urls,
+                                chunk_byte_start,
+                                chunk_byte_end,
+                                col_start,
+                            );
+                            chunk_byte_start = chunk_byte_end;
+                        } else {
+                            chunk_byte_start += chunk.len();
+                        }
                         current_spans.push(Span::styled(chunk, token.style));
                         current_width += chunk_w;
                     }
