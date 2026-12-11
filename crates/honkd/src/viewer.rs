@@ -420,6 +420,7 @@ fn is_duplicate(msg: &Message, heads: &HashMap<String, honk_wire::Cursor>) -> bo
 pub struct Viewer {
     pub id: u64,
     pub is_honk_aware: bool,
+    pub client_name: Option<String>,
     pub attached_sessions: HashSet<String>,
     pub tx: ViewerTx,
     /// In-flight `_honk/oneshot` calls by client `oneshotId`. Dropping a sender (the viewer
@@ -575,6 +576,7 @@ pub async fn viewer_loop(socket: WebSocket, hub: Arc<Hub>) {
     let mut viewer = Viewer {
         id: viewer_id,
         is_honk_aware: false,
+        client_name: None,
         attached_sessions: HashSet::new(),
         tx: viewer_tx,
         oneshots: HashMap::new(),
@@ -758,13 +760,31 @@ pub async fn viewer_loop(socket: WebSocket, hub: Arc<Hub>) {
 
                 if method == Some("session/cancel") {
                     let sid = params.get("sessionId").and_then(Value::as_str);
+                    let reason = params
+                        .pointer("/_meta/honk/reason")
+                        .and_then(Value::as_str)
+                        .and_then(crate::turn::sanitize_cancel_reason);
                     if let Some(sid) = sid {
                         let session_tx = {
                             let sessions = hub.sessions.read().await;
                             sessions.get(sid).map(|h| h.tx.clone())
                         };
                         if let Some(tx) = session_tx {
-                            let _ = tx.send(crate::session::SessionMsg::Cancel).await;
+                            let _ = tx
+                                .send(crate::session::SessionMsg::Cancel {
+                                    viewer_id: viewer.id,
+                                    client_name: viewer.client_name.clone(),
+                                    reason,
+                                })
+                                .await;
+                        } else {
+                            tracing::info!(
+                                session_id = sid,
+                                viewer_id = viewer.id,
+                                caller = viewer.client_name.as_deref().unwrap_or("unknown"),
+                                reason = reason.as_deref().unwrap_or("unknown"),
+                                "session/cancel received for inactive session"
+                            );
                         }
                     }
                     if !id.is_null() {
@@ -779,6 +799,13 @@ pub async fn viewer_loop(socket: WebSocket, hub: Arc<Hub>) {
                 if method == Some("initialize") {
                     if params.pointer("/_meta/honk").is_some() {
                         viewer.is_honk_aware = true;
+                    }
+                    if let Some(name) = params
+                        .pointer("/clientInfo/name")
+                        .and_then(Value::as_str)
+                        .and_then(crate::turn::sanitize_cancel_reason)
+                    {
+                        viewer.client_name = Some(name);
                     }
                     let res = hub.handle_initialize(&params);
                     let resp_frame = crate::rpc::response(id, res);

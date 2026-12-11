@@ -2,6 +2,53 @@ use serde_json::Value;
 
 pub type ViewerId = u64;
 
+pub const MAX_CANCEL_REASON_BYTES: usize = 128;
+
+/// Sanitizes an optional caller-supplied cancel reason from `_meta.honk.reason`:
+/// replaces control characters with spaces, collapses leading/trailing whitespace,
+/// drops empty strings, and caps UTF-8 byte length.
+pub fn sanitize_cancel_reason(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (capped, _) = crate::turn_hook::cap_utf8(trimmed, MAX_CANCEL_REASON_BYTES);
+    let capped_trimmed = capped.trim();
+    if capped_trimmed.is_empty() {
+        None
+    } else {
+        Some(capped_trimmed.to_string())
+    }
+}
+
+fn inject_cancel_reason(res: &mut Value, reason: &str) {
+    let Some(obj) = res.as_object_mut() else {
+        return;
+    };
+    if let Some(meta) = obj.get_mut("_meta").and_then(Value::as_object_mut) {
+        if let Some(honk) = meta.get_mut("honk").and_then(Value::as_object_mut) {
+            honk.insert(
+                "cancel_reason".to_string(),
+                Value::String(reason.to_string()),
+            );
+        } else {
+            meta.insert(
+                "honk".to_string(),
+                serde_json::json!({ "cancel_reason": reason }),
+            );
+        }
+    } else {
+        obj.insert(
+            "_meta".to_string(),
+            serde_json::json!({ "honk": { "cancel_reason": reason } }),
+        );
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct OwnerRef {
     pub viewer: Option<ViewerId>,
@@ -17,6 +64,7 @@ pub struct Inflight {
     pub announced: bool,
     pub prompt_index: usize,
     pub run_id: Option<String>,
+    pub cancel_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -26,6 +74,8 @@ pub struct TurnMeta {
     pub prompt_text: String,
     pub run_id: Option<String>,
     pub honk_reason: Option<String>,
+    #[serde(default)]
+    pub cancel_reason: Option<String>,
 }
 
 impl Inflight {
@@ -46,13 +96,18 @@ impl Inflight {
         client_req_ids
     }
 
-    pub fn to_turn_meta(&self, honk_reason: Option<String>) -> TurnMeta {
+    pub fn to_turn_meta(
+        &self,
+        honk_reason: Option<String>,
+        cancel_reason: Option<String>,
+    ) -> TurnMeta {
         TurnMeta {
             upstream_id: self.upstream_id.clone(),
             client_req_ids: self.client_req_ids(),
             prompt_text: crate::rpc::extract_user_text(&self.params),
             run_id: self.run_id.clone(),
             honk_reason,
+            cancel_reason,
         }
     }
 
@@ -98,6 +153,7 @@ impl Inflight {
             announced: persisted.announced,
             prompt_index: persisted.prompt_index,
             run_id: persisted.run_id,
+            cancel_reason: None,
         }
     }
 }
@@ -219,6 +275,7 @@ impl TurnCore {
             announced: false,
             prompt_index: self.client_prompts,
             run_id: None,
+            cancel_reason: None,
         });
         vec![Action::SendPrompt {
             upstream_id,
@@ -290,7 +347,7 @@ impl TurnCore {
         } else {
             self.run = None;
         }
-        let body = match frame.get("error") {
+        let mut body = match frame.get("error") {
             Some(e) => Reply::Error(e.clone()),
             None => Reply::Result(frame.get("result").cloned().unwrap_or(Value::Null)),
         };
@@ -311,7 +368,17 @@ impl TurnCore {
                     .and_then(Value::as_str)
                     .map(|s| s.to_string())
             };
-            Some(inf.to_turn_meta(honk_reason))
+            let is_cancelled =
+                frame.pointer("/result/stopReason").and_then(Value::as_str) == Some("cancelled");
+            let cancel_reason = if is_cancelled {
+                inf.cancel_reason.clone()
+            } else {
+                None
+            };
+            if let (Some(cr), Reply::Result(res)) = (&cancel_reason, &mut body) {
+                inject_cancel_reason(res, cr);
+            }
+            Some(inf.to_turn_meta(honk_reason, cancel_reason))
         };
         let mut out = vec![Action::Reply {
             owners: inf.owners,
@@ -401,6 +468,7 @@ impl TurnCore {
             announced: false,
             prompt_index: self.client_prompts,
             run_id: None,
+            cancel_reason: None,
         });
         vec![Action::SendPrompt {
             upstream_id,
@@ -424,9 +492,17 @@ impl TurnCore {
         self.consumed_steers.insert(message_id.to_string());
     }
 
-    pub fn on_cancel(&mut self) -> Vec<Action> {
-        if self.inflight.as_ref().is_some_and(|i| !i.announced) {
-            self.cancel_pending = true;
+    /// Records a cancel request for the inflight turn and emits `Action::SendCancel`.
+    /// First non-empty caller-supplied `reason` wins so a subsequent cancel while the
+    /// turn is already winding down does not overwrite the original trigger.
+    pub fn on_cancel(&mut self, reason: Option<String>) -> Vec<Action> {
+        if let Some(inf) = self.inflight.as_mut() {
+            if !inf.announced {
+                self.cancel_pending = true;
+            }
+            if inf.cancel_reason.is_none() && reason.is_some() {
+                inf.cancel_reason = reason;
+            }
         }
         vec![Action::SendCancel]
     }
@@ -449,16 +525,25 @@ impl TurnCore {
         }));
 
         if let Some(inf) = self.inflight.take() {
+            let cancel_reason = if reason == "cancelled" {
+                inf.cancel_reason.clone()
+            } else {
+                None
+            };
+            let mut inf_body = body.clone();
+            if let (Some(cr), Reply::Result(res)) = (&cancel_reason, &mut inf_body) {
+                inject_cancel_reason(res, cr);
+            }
             let turn =
                 if inf.announced || reason == "upstream_restart" || reason == "delivery_unknown" {
-                    Some(inf.to_turn_meta(Some(reason.to_string())))
+                    Some(inf.to_turn_meta(Some(reason.to_string()), cancel_reason))
                 } else {
                     None
                 };
             if !inf.owners.is_empty() {
                 out.push(Action::Reply {
                     owners: inf.owners,
-                    body: body.clone(),
+                    body: inf_body,
                     user_text: None,
                     prompt_index: Some(inf.prompt_index),
                     turn,
@@ -747,6 +832,7 @@ mod tests {
                     prompt_text: "first".into(),
                     run_id: Some("run_1".into()),
                     honk_reason: None,
+                    cancel_reason: None,
                 }),
                 upstream_id: Some("hk1-1".into()),
             }
@@ -799,6 +885,7 @@ mod tests {
                     prompt_text: "first".into(),
                     run_id: None,
                     honk_reason: None,
+                    cancel_reason: None,
                 }),
                 upstream_id: Some("hk1-1".into()),
             }
@@ -853,6 +940,7 @@ mod tests {
                     prompt_text: "hi".into(),
                     run_id: Some("run_1".into()),
                     honk_reason: None,
+                    cancel_reason: None,
                 }),
                 upstream_id: Some("hk1-1".into()),
             }]
@@ -869,7 +957,7 @@ mod tests {
         let _ = core.on_prompt(owner.clone(), json!({"prompt": "hi"}), &mut ids);
 
         // Cancel before announcement
-        let cancel_actions = core.on_cancel();
+        let cancel_actions = core.on_cancel(None);
         assert_eq!(cancel_actions, vec![Action::SendCancel]);
         assert!(core.cancel_pending);
 
@@ -1082,7 +1170,7 @@ mod tests {
         let _ = core.on_prompt(owner1, json!({"prompt": "p1"}), &mut ids);
 
         // Cancel while p1 is unannounced
-        let cancel_actions = core.on_cancel();
+        let cancel_actions = core.on_cancel(None);
         assert_eq!(cancel_actions, vec![Action::SendCancel]);
         assert!(core.cancel_pending);
 
@@ -1374,6 +1462,7 @@ mod tests {
                     prompt_text: "second".into(),
                     run_id: None,
                     honk_reason: None,
+                    cancel_reason: None,
                 }),
                 upstream_id: Some("hk1-2".into()),
             }]
@@ -1457,6 +1546,7 @@ mod tests {
                     prompt_text: "hello".into(),
                     run_id: Some("run_999".into()),
                     honk_reason: None,
+                    cancel_reason: None,
                 }),
                 upstream_id: Some("hk1-1".into()),
             }]
@@ -1639,6 +1729,7 @@ mod tests {
                         prompt_text: "first".into(),
                         run_id: Some("run_1".into()),
                         honk_reason: Some("cancelled".into()),
+                        cancel_reason: None,
                     }),
                     upstream_id: Some("hk1-1".into()),
                 },
@@ -1717,6 +1808,7 @@ mod tests {
                     prompt_text: "first".into(),
                     run_id: None,
                     honk_reason: Some("upstream_restart".into()),
+                    cancel_reason: None,
                 }),
                 upstream_id: Some("hk1-1".into()),
             }]
@@ -1746,6 +1838,7 @@ mod tests {
                     prompt_text: "first".into(),
                     run_id: None,
                     honk_reason: Some("delivery_unknown".into()),
+                    cancel_reason: None,
                 }),
                 upstream_id: Some("hk1-2".into()),
             }]
@@ -1759,6 +1852,7 @@ mod tests {
             prompt_text: "hi".into(),
             run_id: Some("run_1".into()),
             honk_reason: honk_reason.map(String::from),
+            cancel_reason: None,
         }
     }
 
@@ -2206,5 +2300,131 @@ mod tests {
 
         let _ = core.interrupt("cancelled");
         assert_eq!(core.current_prompt_msg_id(), None);
+    }
+
+    #[test]
+    fn test_sanitize_cancel_reason() {
+        assert_eq!(sanitize_cancel_reason(""), None);
+        assert_eq!(sanitize_cancel_reason("   \t\n  "), None);
+        assert_eq!(
+            sanitize_cancel_reason("  stall-watch timeout\n"),
+            Some("stall-watch timeout".to_string())
+        );
+        assert_eq!(
+            sanitize_cancel_reason("line1\nline2\r\tline3"),
+            Some("line1 line2  line3".to_string())
+        );
+        let long = "a".repeat(200);
+        let capped = sanitize_cancel_reason(&long).unwrap();
+        assert_eq!(capped.len(), MAX_CANCEL_REASON_BYTES);
+    }
+
+    #[test]
+    fn test_on_cancel_reason_propagates_to_cancelled_reply_and_turn_meta() {
+        let mut ids = UpstreamIds::new(1);
+        let mut core = TurnCore::default();
+
+        let owner = make_owner(Some(1), 10, Some("req_1"));
+        let _ = core.on_prompt(owner, json!({"prompt": "p"}), &mut ids);
+        let _ = core.on_run_state(Some("run_1".to_string()), &mut ids);
+
+        let cancel_actions = core.on_cancel(Some("stall-watch timeout".to_string()));
+        assert_eq!(cancel_actions, vec![Action::SendCancel]);
+
+        // Second cancel with another reason keeps the first non-empty reason
+        let _ = core.on_cancel(Some("second caller".to_string()));
+
+        let reply_frame = json!({
+            "jsonrpc": "2.0",
+            "id": "hk1-1",
+            "result": { "stopReason": "cancelled" },
+        });
+        let actions = core.on_prompt_reply("hk1-1", &reply_frame, &mut ids);
+        match &actions[0] {
+            Action::Reply { body, turn, .. } => {
+                let Reply::Result(res) = body else {
+                    panic!("expected Result");
+                };
+                assert_eq!(res["stopReason"], "cancelled");
+                assert_eq!(res["_meta"]["honk"]["cancel_reason"], "stall-watch timeout");
+                let meta = turn.as_ref().expect("expected TurnMeta");
+                assert_eq!(meta.honk_reason, None);
+                assert_eq!(meta.cancel_reason.as_deref(), Some("stall-watch timeout"));
+            }
+            other => panic!("expected Reply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_on_cancel_reason_ignored_when_turn_ends_normally() {
+        let mut ids = UpstreamIds::new(1);
+        let mut core = TurnCore::default();
+
+        let owner = make_owner(Some(1), 10, Some("req_1"));
+        let _ = core.on_prompt(owner, json!({"prompt": "p"}), &mut ids);
+        let _ = core.on_run_state(Some("run_1".to_string()), &mut ids);
+
+        let _ = core.on_cancel(Some("stall-watch timeout".to_string()));
+
+        // Turn raced and finished normally with end_turn
+        let reply_frame = json!({
+            "jsonrpc": "2.0",
+            "id": "hk1-1",
+            "result": { "stopReason": "end_turn" },
+        });
+        let actions = core.on_prompt_reply("hk1-1", &reply_frame, &mut ids);
+        match &actions[0] {
+            Action::Reply { body, turn, .. } => {
+                let Reply::Result(res) = body else {
+                    panic!("expected Result");
+                };
+                assert!(res.pointer("/_meta/honk/cancel_reason").is_none());
+                let meta = turn.as_ref().expect("expected TurnMeta");
+                assert_eq!(meta.cancel_reason, None);
+            }
+            other => panic!("expected Reply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_interrupt_cancelled_preserves_cancel_reason_but_upstream_restart_does_not() {
+        let mut ids = UpstreamIds::new(1);
+        let mut core = TurnCore::default();
+
+        let owner = make_owner(Some(1), 10, Some("req_1"));
+        let _ = core.on_prompt(owner, json!({"prompt": "p"}), &mut ids);
+        let _ = core.on_cancel(Some("stall-watch timeout".to_string()));
+        let actions = core.interrupt("cancelled");
+        match &actions[0] {
+            Action::Reply { body, .. } => {
+                let Reply::Result(res) = body else {
+                    panic!("expected Result");
+                };
+                assert_eq!(res["_meta"]["honk"]["reason"], "cancelled");
+                assert_eq!(res["_meta"]["honk"]["cancel_reason"], "stall-watch timeout");
+            }
+            other => panic!("expected Reply, got {other:?}"),
+        }
+
+        // Now test upstream_restart does not leak a prior cancel_reason
+        let mut core2 = TurnCore::default();
+        let owner2 = make_owner(Some(1), 11, Some("req_2"));
+        let _ = core2.on_prompt(owner2, json!({"prompt": "p2"}), &mut ids);
+        let _ = core2.on_run_state(Some("run_2".to_string()), &mut ids);
+        let _ = core2.on_cancel(Some("stall-watch timeout".to_string()));
+        let actions2 = core2.interrupt("upstream_restart");
+        match &actions2[0] {
+            Action::Reply { body, turn, .. } => {
+                let Reply::Result(res) = body else {
+                    panic!("expected Result");
+                };
+                assert_eq!(res["_meta"]["honk"]["reason"], "upstream_restart");
+                assert!(res.pointer("/_meta/honk/cancel_reason").is_none());
+                let meta = turn.as_ref().expect("expected TurnMeta");
+                assert_eq!(meta.honk_reason.as_deref(), Some("upstream_restart"));
+                assert_eq!(meta.cancel_reason, None);
+            }
+            other => panic!("expected Reply, got {other:?}"),
+        }
     }
 }

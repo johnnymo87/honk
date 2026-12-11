@@ -233,7 +233,11 @@ pub enum SessionMsg {
         id: Value,
         params: Value,
     },
-    Cancel,
+    Cancel {
+        viewer_id: ViewerId,
+        client_name: Option<String>,
+        reason: Option<String>,
+    },
     Answer {
         viewer_id: ViewerId,
         frame: Value,
@@ -2587,7 +2591,7 @@ impl Session {
                                 .inflight
                                 .as_ref()
                                 .filter(|inf| &inf.upstream_id == uid)
-                                .map(|inf| inf.to_turn_meta(None))
+                                .map(|inf| inf.to_turn_meta(None, None))
                                 .unwrap_or_else(|| TurnMeta {
                                     upstream_id: uid.clone(),
                                     client_req_ids: owner
@@ -2598,6 +2602,7 @@ impl Session {
                                     prompt_text: crate::rpc::extract_user_text(&params),
                                     run_id: self.turn.run.clone(),
                                     honk_reason: None,
+                                    cancel_reason: None,
                                 });
                             let now_ms = now_ms();
                             hook.emit(TurnEvent::started(&self.sid, &meta, now_ms));
@@ -3229,14 +3234,52 @@ impl Session {
                     }
                 }
             }
-            SessionMsg::Cancel => {
+            SessionMsg::Cancel {
+                viewer_id,
+                client_name,
+                reason,
+            } => {
                 if matches!(self.state, ActorState::Reattaching | ActorState::Rebuilding)
                     && self.queued_msgs.len() < 1024
                 {
-                    self.queued_msgs.push_back(SessionMsg::Cancel);
+                    tracing::info!(
+                        session_id = %self.sid,
+                        viewer_id = viewer_id,
+                        caller = client_name.as_deref().unwrap_or("unknown"),
+                        reason = reason.as_deref().unwrap_or("unknown"),
+                        queued = true,
+                        "session/cancel queued while session reattaching/rebuilding"
+                    );
+                    self.queued_msgs.push_back(SessionMsg::Cancel {
+                        viewer_id,
+                        client_name,
+                        reason,
+                    });
                     return;
                 }
-                let mut actions = self.turn.on_cancel();
+                let turn_upstream_id = self
+                    .turn
+                    .inflight
+                    .as_ref()
+                    .map(|i| i.upstream_id.as_str())
+                    .unwrap_or("none");
+                let run_id = self
+                    .turn
+                    .inflight
+                    .as_ref()
+                    .and_then(|i| i.run_id.as_deref())
+                    .or(self.turn.run.as_deref())
+                    .unwrap_or("none");
+                tracing::info!(
+                    session_id = %self.sid,
+                    upstream_id = turn_upstream_id,
+                    run_id = run_id,
+                    viewer_id = viewer_id,
+                    caller = client_name.as_deref().unwrap_or("unknown"),
+                    reason = reason.as_deref().unwrap_or("unknown"),
+                    "session/cancel received"
+                );
+                let mut actions = self.turn.on_cancel(reason);
 
                 // If inflight prompt was unannounced (e.g. prompt POST was ambiguous and never arrived at goose),
                 // cancel resolves it immediately so owners get a cancelled reply and the ledger is updated to Done.
@@ -5719,6 +5762,7 @@ mod tests {
             client_req_ids: vec!["c1".to_string()],
             prompt_text: "test prompt".to_string(),
             honk_reason: None,
+            cancel_reason: None,
         };
         session
             .handle_reply_text(

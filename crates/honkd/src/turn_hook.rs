@@ -39,6 +39,8 @@ pub struct TurnEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub honk_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub final_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub final_text_truncated: Option<bool>,
@@ -65,6 +67,7 @@ impl TurnEvent {
             at_ms,
             stop_reason: None,
             honk_reason: None,
+            cancel_reason: None,
             final_text: None,
             final_text_truncated: None,
             error: None,
@@ -103,6 +106,7 @@ impl TurnEvent {
             at_ms,
             stop_reason,
             honk_reason: meta.honk_reason.clone(),
+            cancel_reason: meta.cancel_reason.clone(),
             final_text,
             final_text_truncated,
             error,
@@ -381,6 +385,7 @@ mod tests {
             prompt_text: "run prompt".to_string(),
             run_id: Some("run-42".to_string()),
             honk_reason: None,
+            cancel_reason: None,
         }
     }
 
@@ -537,6 +542,7 @@ mod tests {
             prompt_text: large_prompt,
             run_id: None,
             honk_reason: None,
+            cancel_reason: None,
         };
 
         let ev_start = TurnEvent::started("sid-1", &meta, 1);
