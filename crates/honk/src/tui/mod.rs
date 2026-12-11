@@ -1,6 +1,7 @@
 pub mod activity;
 pub mod app;
 pub mod composer;
+pub mod hyperlink;
 pub mod keys;
 pub mod markdown;
 pub mod model_picker;

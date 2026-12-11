@@ -15,6 +15,7 @@ use crate::chat::driver::{ConnectionState, StateSnapshot, UiCommand, UiEvent};
 use crate::chat::types::Notice;
 use crate::tui::activity;
 use crate::tui::composer;
+use crate::tui::hyperlink::{HyperlinkBackend, LinkEntry, LinkOverlay};
 use crate::tui::keys::{Action, configure_key_handler, resolve};
 use crate::tui::model_picker::{ModelPicker, PickerOutcome};
 use crate::tui::status::StatusBar;
@@ -145,6 +146,9 @@ pub struct App {
     /// True when a `/quote` succeeded in this view without honkd returning `lastReplyId`
     /// (deploy skew against an older honkd).
     last_quote_missing_id: bool,
+    /// Screen-space OSC 8 hyperlink overlay populated during `draw` and read by
+    /// `HyperlinkBackend`.
+    pub link_overlay: LinkOverlay,
     /// Captures OSC 52 output in unit tests instead of leaking escape codes to stdout.
     #[cfg(test)]
     pub(crate) osc52_buf: Vec<u8>,
@@ -283,6 +287,7 @@ impl App {
             last_quote_id: None,
             last_quote_in_progress: false,
             last_quote_missing_id: false,
+            link_overlay: LinkOverlay::new(),
             #[cfg(test)]
             osc52_buf: Vec::new(),
         }
@@ -1350,7 +1355,11 @@ impl App {
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
-        let area = content_area(frame.area());
+        let full_area = frame.area();
+        self.link_overlay
+            .with_mut(|fl| fl.reset(full_area.width, full_area.height));
+
+        let area = content_area(full_area);
         if area.width == 0 || area.height == 0 {
             return;
         }
@@ -1393,19 +1402,37 @@ impl App {
         // 1. Transcript pane: render each pre-wrapped `Line` directly so its
         // `Line::style` (such as user-message background tint) fills the full
         // row width without needing trailing whitespace.
-        let lines = self.viewport.visible_lines(
+        let lines = self.viewport.visible_lines_with_links(
             &mut self.transcript,
             transcript_area.width,
             transcript_area.height as usize,
         );
-        for (i, line) in lines.iter().enumerate() {
-            let y = transcript_area.y + i as u16;
-            if y >= transcript_area.bottom() {
-                break;
+        self.link_overlay.with_mut(|fl| {
+            for (i, (line, row_links)) in lines.iter().enumerate() {
+                let y = transcript_area.y + i as u16;
+                if y >= transcript_area.bottom() {
+                    break;
+                }
+                let row = Rect::new(transcript_area.x, y, transcript_area.width, 1);
+                frame.render_widget(line, row);
+                for span in row_links {
+                    let x_start = transcript_area.x.saturating_add(span.col_start);
+                    let x_end = transcript_area
+                        .x
+                        .saturating_add(span.col_end)
+                        .min(transcript_area.right());
+                    fl.set_row_span(
+                        y,
+                        x_start,
+                        x_end,
+                        LinkEntry {
+                            id: span.id,
+                            url: span.url.clone(),
+                        },
+                    );
+                }
             }
-            let row = Rect::new(transcript_area.x, y, transcript_area.width, 1);
-            frame.render_widget(line, row);
-        }
+        });
 
         // 2. Status bar
         let status_bar = StatusBar {
@@ -1442,6 +1469,8 @@ impl App {
 
         // 5. Model picker popup if active
         if let Some(ref mut picker) = self.model_picker {
+            // Clear transcript links while the modal overlay covers the screen.
+            self.link_overlay.with_mut(|fl| fl.clear_all());
             picker.render(area, frame.buffer_mut());
             if let Some((cx, cy)) = picker.cursor_position(area) {
                 frame.set_cursor_position(Position::new(cx, cy));
@@ -1475,13 +1504,15 @@ pub fn restore_terminal() {
         crossterm::terminal::LeaveAlternateScreen,
         crossterm::cursor::Show
     );
-    // Disable alternate scroll mode and pop title from stack
-    let _ = stdout.write_all(b"\x1b[?1007l\x1b[23;0t");
+    // Close any open OSC 8 hyperlink, disable alternate scroll mode, and pop title from stack
+    let _ = stdout.write_all(b"\x1b]8;;\x1b\\\x1b[?1007l\x1b[23;0t");
     let _ = stdout.flush();
 }
 
-pub fn setup_terminal() -> anyhow::Result<(
-    ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+pub fn setup_terminal(
+    link_overlay: LinkOverlay,
+) -> anyhow::Result<(
+    ratatui::Terminal<HyperlinkBackend<std::io::Stdout>>,
     TerminalGuard,
 )> {
     RESTORED.store(false, Ordering::SeqCst);
@@ -1506,7 +1537,7 @@ pub fn setup_terminal() -> anyhow::Result<(
         default_hook(info);
     }));
 
-    let backend = ratatui::backend::CrosstermBackend::new(stdout);
+    let backend = HyperlinkBackend::new(stdout, link_overlay);
     let terminal = ratatui::Terminal::new(backend)?;
     Ok((terminal, guard))
 }
@@ -1529,7 +1560,7 @@ pub async fn run_app(
     mut ui_rx: mpsc::UnboundedReceiver<UiEvent>,
     handle: crate::chat::driver::DriverHandle,
 ) -> anyhow::Result<i32> {
-    let (mut terminal, _guard) = setup_terminal()?;
+    let (mut terminal, _guard) = setup_terminal(app.link_overlay.clone())?;
 
     let mut event_stream = crossterm::event::EventStream::new();
     let mut render_interval = tokio::time::interval(std::time::Duration::from_millis(33));

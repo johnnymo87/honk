@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use crate::chat::driver::{ConnectionState, UiEvent};
 use crate::chat::types::{Notice, NoticeKind};
+use crate::tui::hyperlink::{HyperlinkSpan, find_urls, hash_seed, link_id};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BlockKind {
@@ -59,6 +60,7 @@ pub struct CachedBlock {
     pub revision: u64,
     pub height: usize,
     pub lines: Arc<[Line<'static>]>,
+    pub links: Arc<[Vec<HyperlinkSpan>]>,
 }
 
 #[derive(Clone, Debug)]
@@ -466,8 +468,16 @@ impl Transcript {
     }
 
     pub fn render_block(&mut self, block_idx: usize, width: u16) -> Arc<[Line<'static>]> {
+        self.render_block_with_links(block_idx, width).0
+    }
+
+    pub fn render_block_with_links(
+        &mut self,
+        block_idx: usize,
+        width: u16,
+    ) -> (Arc<[Line<'static>]>, Arc<[Vec<HyperlinkSpan>]>) {
         if block_idx >= self.blocks.len() {
-            return Arc::new([]);
+            return (Arc::new([]), Arc::new([]));
         }
         let block = &self.blocks[block_idx];
         let flags = ExpansionFlags {
@@ -491,14 +501,15 @@ impl Transcript {
             .get(&key)
             .filter(|e| e.revision == block.revision)
         {
-            return entry.lines.clone();
+            return (entry.lines.clone(), entry.links.clone());
         }
 
         self.render_count += 1;
 
         let is_streaming = self.active_run.is_some() && block_idx == self.blocks.len() - 1;
+        let mut link_ctx = LinkCtx::new(&block.key);
 
-        let mut lines_vec = match block.kind {
+        let mut rows = match block.kind {
             BlockKind::User => {
                 if block_idx > 0
                     && self.blocks[block_idx - 1].kind == BlockKind::User
@@ -513,33 +524,52 @@ impl Transcript {
                     {
                         count += 1;
                     }
-                    render_user(&block.text, count, self.json_expanded, self.color, width)
+                    render_user(
+                        &block.text,
+                        count,
+                        self.json_expanded,
+                        self.color,
+                        width,
+                        &mut link_ctx,
+                    )
                 }
             }
-            BlockKind::Assistant => render_assistant(&block.text, is_streaming, width),
-            BlockKind::Thought => render_thought(&block.text, self.thoughts_expanded, width),
-            BlockKind::Tool => render_tool(block, self.tools_expanded, width),
-            BlockKind::Notice => render_notice(block, width),
+            BlockKind::Assistant => {
+                render_assistant(&block.text, is_streaming, width, &mut link_ctx)
+            }
+            BlockKind::Thought => {
+                render_thought(&block.text, self.thoughts_expanded, width, &mut link_ctx)
+            }
+            BlockKind::Tool => render_tool(block, self.tools_expanded, width, &mut link_ctx),
+            BlockKind::Notice => render_notice(block, width, &mut link_ctx),
         };
 
-        if !lines_vec.is_empty()
+        if !rows.is_empty()
             && block_idx > 0
             && needs_separator(self.blocks[block_idx - 1].kind, block.kind)
         {
-            lines_vec.insert(0, Line::raw(""));
+            rows.insert(0, (Line::raw(""), Vec::new()));
         }
 
-        let height = lines_vec.len();
+        let height = rows.len();
+        let mut lines_vec = Vec::with_capacity(height);
+        let mut links_vec = Vec::with_capacity(height);
+        for (line, links) in rows {
+            lines_vec.push(line);
+            links_vec.push(links);
+        }
         let arc_lines: Arc<[Line<'static>]> = lines_vec.into();
+        let arc_links: Arc<[Vec<HyperlinkSpan>]> = links_vec.into();
         self.layout_cache.insert(
             key,
             CachedBlock {
                 revision: block.revision,
                 height,
                 lines: arc_lines.clone(),
+                links: arc_links.clone(),
             },
         );
-        arc_lines
+        (arc_lines, arc_links)
     }
 
     pub fn block_height(&mut self, block_idx: usize, width: u16) -> usize {
@@ -781,12 +811,86 @@ fn extract_notification_line(u: &Value) -> Option<String> {
 }
 
 // Line wrapping helpers
+type WrappedRow = (Line<'static>, Vec<HyperlinkSpan>);
+
+struct LinkCtx {
+    seed: u64,
+    next_occ: usize,
+}
+
+impl LinkCtx {
+    fn new(key: &BlockKey) -> Self {
+        let key_str = format!("{key:?}");
+        Self {
+            seed: hash_seed(key_str.as_bytes()),
+            next_occ: 0,
+        }
+    }
+
+    fn next_id(&mut self, url: &str) -> u64 {
+        let occ = self.next_occ;
+        self.next_occ += 1;
+        link_id(self.seed, occ, url)
+    }
+}
+
+struct IndexedUrl {
+    byte_start: usize,
+    byte_end: usize,
+    id: u64,
+    url: Arc<str>,
+}
+
+fn record_links_for_slice(
+    row_links: &mut Vec<HyperlinkSpan>,
+    plain: &str,
+    urls: &[IndexedUrl],
+    b_start: usize,
+    b_end: usize,
+    col_start: usize,
+) {
+    if urls.is_empty() || b_start >= b_end {
+        return;
+    }
+    for u in urls {
+        if u.byte_end <= b_start {
+            continue;
+        }
+        if u.byte_start >= b_end {
+            break;
+        }
+        let ov_start = b_start.max(u.byte_start);
+        let ov_end = b_end.min(u.byte_end);
+        let prefix_w = unicode_width::UnicodeWidthStr::width(&plain[b_start..ov_start]);
+        let seg_w = unicode_width::UnicodeWidthStr::width(&plain[ov_start..ov_end]);
+        if seg_w == 0 {
+            continue;
+        }
+        let c_start = (col_start + prefix_w) as u16;
+        let c_end = (col_start + prefix_w + seg_w) as u16;
+        if let Some(last) = row_links.last_mut()
+            && last.id == u.id
+            && last.col_end == c_start
+        {
+            last.col_end = c_end;
+        } else {
+            row_links.push(HyperlinkSpan {
+                col_start: c_start,
+                col_end: c_end,
+                id: u.id,
+                url: u.url.clone(),
+            });
+        }
+    }
+}
+
 struct Token {
     text: String,
     style: Style,
     is_whitespace: bool,
     is_newline: bool,
     width: usize,
+    byte_start: usize,
 }
 
 fn detect_hanging_indent(line: &Line) -> usize {
@@ -860,8 +964,59 @@ pub fn wrap_line_with_indent(
     width: usize,
     hanging_indent: usize,
 ) -> Vec<Line<'static>> {
+    let mut ctx = LinkCtx {
+        seed: 0,
+        next_occ: 0,
+    };
+    wrap_line_with_indent_and_links(line, width, hanging_indent, &mut ctx)
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect()
+}
+
+fn wrap_line_with_links(
+    line: Line<'static>,
+    width: usize,
+    link_ctx: &mut LinkCtx,
+) -> Vec<WrappedRow> {
+    let hanging_indent = detect_hanging_indent(&line);
+    wrap_line_with_indent_and_links(line, width, hanging_indent, link_ctx)
+}
+
+fn wrap_line_with_indent_and_links(
+    line: Line<'static>,
+    width: usize,
+    hanging_indent: usize,
+    link_ctx: &mut LinkCtx,
+) -> Vec<WrappedRow> {
     let line_style = line.style;
     let max_width = width.max(1);
+
+    // Detect bare URLs on the unwrapped line so every wrapped segment of the
+    // same URL gets the exact same OSC 8 id and unmodified target URI.
+    let (plain, indexed_urls): (String, Vec<IndexedUrl>) =
+        if line.spans.iter().any(|s| s.content.contains(':')) {
+            let mut buf = String::new();
+            for s in &line.spans {
+                buf.push_str(s.content.as_ref());
+            }
+            let urls = find_urls(&buf)
+                .into_iter()
+                .map(|u| {
+                    let id = link_ctx.next_id(&u.url);
+                    IndexedUrl {
+                        byte_start: u.byte_start,
+                        byte_end: u.byte_end,
+                        id,
+                        url: u.url,
+                    }
+                })
+                .collect();
+            (buf, urls)
+        } else {
+            (String::new(), Vec::new())
+        };
+
     let total_width: usize = line
         .spans
         .iter()
@@ -869,7 +1024,11 @@ pub fn wrap_line_with_indent(
         .sum();
 
     if total_width <= max_width && !line.spans.iter().any(|s| s.content.contains('\n')) {
-        return vec![line];
+        let mut row_links = Vec::new();
+        if !indexed_urls.is_empty() {
+            record_links_for_slice(&mut row_links, &plain, &indexed_urls, 0, plain.len(), 0);
+        }
+        return vec![(line, row_links)];
     }
 
     let hanging_indent = hanging_indent.min(max_width.saturating_sub(10));
@@ -881,20 +1040,24 @@ pub fn wrap_line_with_indent(
 
     // Tokenize
     let mut tokens: Vec<Token> = Vec::new();
+    let mut byte_cursor: usize = 0;
     for span in line.spans {
         let content = span.content;
         let style = span.style;
         let mut chars = content.chars().peekable();
 
         while let Some(&c) = chars.peek() {
+            let tok_byte_start = byte_cursor;
             if c == '\n' {
                 chars.next();
+                byte_cursor += c.len_utf8();
                 tokens.push(Token {
                     text: "\n".to_string(),
                     style,
                     is_whitespace: true,
                     is_newline: true,
                     width: 0,
+                    byte_start: tok_byte_start,
                 });
             } else if c.is_whitespace() {
                 let mut ws = String::new();
@@ -903,6 +1066,7 @@ pub fn wrap_line_with_indent(
                     if next_c != '\n' && next_c.is_whitespace() {
                         ws.push(next_c);
                         w += unicode_width::UnicodeWidthChar::width(next_c).unwrap_or(1);
+                        byte_cursor += next_c.len_utf8();
                         chars.next();
                     } else {
                         break;
@@ -914,18 +1078,21 @@ pub fn wrap_line_with_indent(
                     is_whitespace: true,
                     is_newline: false,
                     width: w,
+                    byte_start: tok_byte_start,
                 });
             } else {
                 let char_width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
                 if char_width >= 2 {
                     // CJK or emoji: individual token so it can wrap freely
                     chars.next();
+                    byte_cursor += c.len_utf8();
                     tokens.push(Token {
                         text: c.to_string(),
                         style,
                         is_whitespace: false,
                         is_newline: false,
                         width: char_width,
+                        byte_start: tok_byte_start,
                     });
                 } else {
                     // ASCII word
@@ -937,6 +1104,7 @@ pub fn wrap_line_with_indent(
                             if nw < 2 {
                                 word.push(next_c);
                                 w += nw;
+                                byte_cursor += next_c.len_utf8();
                                 chars.next();
                             } else {
                                 break;
@@ -951,14 +1119,16 @@ pub fn wrap_line_with_indent(
                         is_whitespace: false,
                         is_newline: false,
                         width: w,
+                        byte_start: tok_byte_start,
                     });
                 }
             }
         }
     }
 
-    let mut result: Vec<Line<'static>> = Vec::new();
+    let mut result: Vec<WrappedRow> = Vec::new();
     let mut current_spans: Vec<Span<'static>> = Vec::new();
+    let mut current_links: Vec<HyperlinkSpan> = Vec::new();
     let mut current_width: usize = 0;
     let mut is_start_of_original_line = true;
 
@@ -966,7 +1136,7 @@ pub fn wrap_line_with_indent(
         if token.is_newline {
             let mut l = Line::from(std::mem::take(&mut current_spans));
             l.style = line_style;
-            result.push(l);
+            result.push((l, std::mem::take(&mut current_links)));
             current_width = 0;
             is_start_of_original_line = true;
             continue;
@@ -986,7 +1156,7 @@ pub fn wrap_line_with_indent(
             } else {
                 let mut l = Line::from(std::mem::take(&mut current_spans));
                 l.style = line_style;
-                result.push(l);
+                result.push((l, std::mem::take(&mut current_links)));
                 if let Some(ref ind) = indent_span {
                     current_spans.push(ind.clone());
                     current_width = hanging_indent;
@@ -1009,13 +1179,22 @@ pub fn wrap_line_with_indent(
         }
 
         if current_width + token.width <= max_width {
+            let b_end = token.byte_start + token.text.len();
+            record_links_for_slice(
+                &mut current_links,
+                &plain,
+                &indexed_urls,
+                token.byte_start,
+                b_end,
+                current_width,
+            );
             current_spans.push(Span::styled(token.text, token.style));
             current_width += token.width;
         } else {
             if current_width > 0 && (current_width > hanging_indent || result.is_empty()) {
                 let mut l = Line::from(std::mem::take(&mut current_spans));
                 l.style = line_style;
-                result.push(l);
+                result.push((l, std::mem::take(&mut current_links)));
                 current_width = 0;
             }
 
@@ -1029,6 +1208,15 @@ pub fn wrap_line_with_indent(
             }
 
             if current_width + token.width <= max_width {
+                let b_end = token.byte_start + token.text.len();
+                record_links_for_slice(
+                    &mut current_links,
+                    &plain,
+                    &indexed_urls,
+                    token.byte_start,
+                    b_end,
+                    current_width,
+                );
                 current_spans.push(Span::styled(token.text, token.style));
                 current_width += token.width;
             } else {
@@ -1036,12 +1224,13 @@ pub fn wrap_line_with_indent(
                 // Coalesce: split an over-wide token into chunks of available width,
                 // one span per wrapped line.
                 let mut chars = token.text.chars().peekable();
+                let mut chunk_byte_start = token.byte_start;
                 while chars.peek().is_some() {
                     let avail = max_width.saturating_sub(current_width);
                     if avail == 0 {
                         let mut l = Line::from(std::mem::take(&mut current_spans));
                         l.style = line_style;
-                        result.push(l);
+                        result.push((l, std::mem::take(&mut current_links)));
                         if let Some(ref ind) = indent_span {
                             current_spans.push(ind.clone());
                             current_width = hanging_indent;
@@ -1068,13 +1257,23 @@ pub fn wrap_line_with_indent(
                         }
                     }
                     if !chunk.is_empty() {
+                        let chunk_byte_end = chunk_byte_start + chunk.len();
+                        record_links_for_slice(
+                            &mut current_links,
+                            &plain,
+                            &indexed_urls,
+                            chunk_byte_start,
+                            chunk_byte_end,
+                            current_width,
+                        );
+                        chunk_byte_start = chunk_byte_end;
                         current_spans.push(Span::styled(chunk, token.style));
                         current_width += chunk_w;
                     }
                     if current_width >= max_width && chars.peek().is_some() {
                         let mut l = Line::from(std::mem::take(&mut current_spans));
                         l.style = line_style;
-                        result.push(l);
+                        result.push((l, std::mem::take(&mut current_links)));
                         if let Some(ref ind) = indent_span {
                             current_spans.push(ind.clone());
                             current_width = hanging_indent;
@@ -1093,7 +1292,7 @@ pub fn wrap_line_with_indent(
         if !is_only_hanging_indent || result.is_empty() {
             let mut l = Line::from(current_spans);
             l.style = line_style;
-            result.push(l);
+            result.push((l, current_links));
         }
     }
 
@@ -1329,7 +1528,12 @@ fn extract_wake_summary(val: &OrderedValue, max_len: usize) -> String {
     }
 }
 
-fn render_structured_json(val: &OrderedValue, width: u16, count: usize) -> Vec<Line<'static>> {
+fn render_structured_json(
+    val: &OrderedValue,
+    width: u16,
+    count: usize,
+    link_ctx: &mut LinkCtx,
+) -> Vec<WrappedRow> {
     let mut raw_lines: Vec<(Line<'static>, usize)> = Vec::new();
 
     if let Some(map) = val.as_object() {
@@ -1342,7 +1546,7 @@ fn render_structured_json(val: &OrderedValue, width: u16, count: usize) -> Vec<L
                     Style::default().add_modifier(Modifier::DIM),
                 ));
             }
-            return wrap_line(l, width as usize);
+            return wrap_line_with_links(l, width as usize, link_ctx);
         }
         for (key, v) in map {
             if is_empty_value(v) {
@@ -1360,7 +1564,7 @@ fn render_structured_json(val: &OrderedValue, width: u16, count: usize) -> Vec<L
                     Style::default().add_modifier(Modifier::DIM),
                 ));
             }
-            return wrap_line(l, width as usize);
+            return wrap_line_with_links(l, width as usize, link_ctx);
         }
         for item in arr {
             if is_empty_value(item) {
@@ -1378,7 +1582,12 @@ fn render_structured_json(val: &OrderedValue, width: u16, count: usize) -> Vec<L
                 Style::default().add_modifier(Modifier::DIM),
             ));
         }
-        out.extend(wrap_line_with_indent(line, width as usize, hanging_indent));
+        out.extend(wrap_line_with_indent_and_links(
+            line,
+            width as usize,
+            hanging_indent,
+            link_ctx,
+        ));
     }
     out
 }
@@ -1704,24 +1913,34 @@ fn user_chrome_widths(width: u16) -> (usize, &'static str) {
 }
 
 fn frame_user_lines(
-    inner_lines: Vec<Line<'static>>,
+    inner_lines: Vec<WrappedRow>,
     bar_style: Style,
     row_style: Style,
     left_pad: &'static str,
     vertical_pad: bool,
-) -> Vec<Line<'static>> {
+) -> Vec<WrappedRow> {
+    let prefix_w = (unicode_width::UnicodeWidthStr::width(USER_BAR) + left_pad.len()) as u16;
     let mut out = Vec::with_capacity(inner_lines.len() + if vertical_pad { 2 } else { 0 });
-    let pad_row = || Line::from(Span::styled(USER_BAR, bar_style)).style(row_style);
+    let pad_row = || {
+        (
+            Line::from(Span::styled(USER_BAR, bar_style)).style(row_style),
+            Vec::new(),
+        )
+    };
     if vertical_pad {
         out.push(pad_row());
     }
-    for mut line in inner_lines {
+    for (mut line, mut links) in inner_lines {
         if !left_pad.is_empty() {
             line.spans.insert(0, Span::raw(left_pad));
         }
         line.spans.insert(0, Span::styled(USER_BAR, bar_style));
         line.style = line.style.patch(row_style);
-        out.push(line);
+        for span in &mut links {
+            span.col_start = span.col_start.saturating_add(prefix_w);
+            span.col_end = span.col_end.saturating_add(prefix_w);
+        }
+        out.push((line, links));
     }
     if vertical_pad {
         out.push(pad_row());
@@ -1735,7 +1954,8 @@ fn render_user(
     json_expanded: bool,
     color: bool,
     width: u16,
-) -> Vec<Line<'static>> {
+    link_ctx: &mut LinkCtx,
+) -> Vec<WrappedRow> {
     let (bar_style, row_style) = user_block_styles(raw, color);
     let (inner_width, left_pad) = user_chrome_widths(width);
 
@@ -1746,7 +1966,7 @@ fn render_user(
         && (val.is_object() || val.is_array())
     {
         if json_expanded {
-            let inner = render_structured_json(&val, inner_width as u16, count);
+            let inner = render_structured_json(&val, inner_width as u16, count, link_ctx);
             return frame_user_lines(inner, bar_style, row_style, left_pad, true);
         } else {
             let kb = raw.len().div_ceil(1024);
@@ -1769,12 +1989,12 @@ fn render_user(
                 text,
                 Style::default().add_modifier(Modifier::DIM),
             ));
-            let inner = wrap_line(line, inner_width);
+            let inner = wrap_line_with_links(line, inner_width, link_ctx);
             return frame_user_lines(inner, bar_style, row_style, left_pad, false);
         }
     }
 
-    let mut inner = Vec::new();
+    let mut inner: Vec<WrappedRow> = Vec::new();
     let lines: Vec<&str> = raw.lines().collect();
     if lines.is_empty() {
         let mut spans = Vec::new();
@@ -1784,7 +2004,7 @@ fn render_user(
                 Style::default().add_modifier(Modifier::DIM),
             ));
         }
-        inner.push(Line::from(spans));
+        inner.push((Line::from(spans), Vec::new()));
         return frame_user_lines(inner, bar_style, row_style, left_pad, true);
     }
 
@@ -1797,18 +2017,24 @@ fn render_user(
                 Style::default().add_modifier(Modifier::DIM),
             ),
         ];
-        inner.extend(wrap_line_with_indent(Line::from(spans), inner_width, 0));
+        inner.extend(wrap_line_with_indent_and_links(
+            Line::from(spans),
+            inner_width,
+            0,
+            link_ctx,
+        ));
         return frame_user_lines(inner, bar_style, row_style, left_pad, true);
     }
 
     for l in lines {
         if l.is_empty() {
-            inner.push(Line::raw(""));
+            inner.push((Line::raw(""), Vec::new()));
         } else {
-            inner.extend(wrap_line_with_indent(
+            inner.extend(wrap_line_with_indent_and_links(
                 Line::from(Span::raw(l.to_string())),
                 inner_width,
                 0,
+                link_ctx,
             ));
         }
     }
@@ -1867,14 +2093,19 @@ fn looks_like_json_opening(text: &str) -> bool {
     false
 }
 
-fn render_assistant(raw: &str, is_streaming: bool, width: u16) -> Vec<Line<'static>> {
+fn render_assistant(
+    raw: &str,
+    is_streaming: bool,
+    width: u16,
+    link_ctx: &mut LinkCtx,
+) -> Vec<WrappedRow> {
     let trimmed = raw.trim();
     if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']')))
         && let Ok(val) = serde_json::from_str::<OrderedValue>(trimmed)
         && (val.is_object() || val.is_array())
     {
-        return render_structured_json(&val, width, 1);
+        return render_structured_json(&val, width, 1, link_ctx);
     }
 
     if is_streaming && looks_like_json_opening(raw) {
@@ -1886,7 +2117,7 @@ fn render_assistant(raw: &str, is_streaming: bool, width: u16) -> Vec<Line<'stat
                 Style::default().add_modifier(Modifier::DIM),
             ),
         ]);
-        return wrap_line(line, width as usize);
+        return wrap_line_with_links(line, width as usize, link_ctx);
     }
 
     let last_nl = raw.rfind('\n');
@@ -1899,7 +2130,11 @@ fn render_assistant(raw: &str, is_streaming: bool, width: u16) -> Vec<Line<'stat
     if !committed.is_empty() {
         if raw.len() > 200 * 1024 {
             for line in committed.lines() {
-                out_lines.extend(wrap_line(Line::from(line.to_string()), width as usize));
+                out_lines.extend(wrap_line_with_links(
+                    Line::from(line.to_string()),
+                    width as usize,
+                    link_ctx,
+                ));
             }
         } else {
             let mut lines = super::markdown::render_markdown(committed, width);
@@ -1914,14 +2149,14 @@ fn render_assistant(raw: &str, is_streaming: bool, width: u16) -> Vec<Line<'stat
                 }
             }
             for line in lines {
-                out_lines.extend(wrap_line(line, width as usize));
+                out_lines.extend(wrap_line_with_links(line, width as usize, link_ctx));
             }
         }
     }
 
     if !tail.is_empty() {
         let tail_line = Line::from(tail.to_string());
-        out_lines.extend(wrap_line(tail_line, width as usize));
+        out_lines.extend(wrap_line_with_links(tail_line, width as usize, link_ctx));
     }
 
     out_lines
@@ -1960,7 +2195,12 @@ fn thought_title(raw: &str) -> (Option<&str>, &str) {
 /// A thinking block: a header (`- Thought: <title>` expanded, `+ Thought: <title> · N
 /// lines` collapsed, after opencode's reasoning header) and, when expanded, the
 /// reasoning text. A block with no text says so instead of looking like one blank line.
-fn render_thought(raw: &str, expanded: bool, width: u16) -> Vec<Line<'static>> {
+fn render_thought(
+    raw: &str,
+    expanded: bool,
+    width: u16,
+    link_ctx: &mut LinkCtx,
+) -> Vec<WrappedRow> {
     let header_style = Style::default()
         .fg(Color::Yellow)
         .add_modifier(Modifier::DIM);
@@ -1981,14 +2221,15 @@ fn render_thought(raw: &str, expanded: bool, width: u16) -> Vec<Line<'static>> {
         header.push_str(&format!(" · {n} line{}", if n == 1 { "" } else { "s" }));
     }
 
-    let mut out = wrap_line(
+    let mut out = wrap_line_with_links(
         Line::from(Span::styled(header, header_style)),
         width as usize,
+        link_ctx,
     );
     if expanded {
         for l in body.lines() {
             let line = Line::from(Span::styled(l.to_string(), body_style));
-            out.extend(wrap_line(line, width as usize));
+            out.extend(wrap_line_with_links(line, width as usize, link_ctx));
         }
     }
     out
@@ -2012,7 +2253,12 @@ fn truncate_tool_text(text: &str) -> (Vec<String>, usize) {
     (lines, more_count)
 }
 
-fn render_tool(block: &Block, expanded: bool, width: u16) -> Vec<Line<'static>> {
+fn render_tool(
+    block: &Block,
+    expanded: bool,
+    width: u16,
+    link_ctx: &mut LinkCtx,
+) -> Vec<WrappedRow> {
     let is_final_output = block.title.ends_with("final_output");
 
     let (glyph, glyph_style) = match block.status.as_str() {
@@ -2042,39 +2288,59 @@ fn render_tool(block: &Block, expanded: bool, width: u16) -> Vec<Line<'static>> 
             Style::default().add_modifier(Modifier::DIM),
         ));
     }
-    let mut out = wrap_line(Line::from(header_spans), width as usize);
+    let mut out = wrap_line_with_links(Line::from(header_spans), width as usize, link_ctx);
 
     if expanded {
         if !block.input_text.is_empty() {
-            out.push(Line::from(Span::styled(
-                "  Input:",
-                Style::default().add_modifier(Modifier::DIM),
-            )));
+            out.push((
+                Line::from(Span::styled(
+                    "  Input:",
+                    Style::default().add_modifier(Modifier::DIM),
+                )),
+                Vec::new(),
+            ));
             let (in_lines, more_count) = truncate_tool_text(&block.input_text);
             for l in in_lines {
-                out.extend(wrap_line(Line::from(format!("    {}", l)), width as usize));
+                out.extend(wrap_line_with_links(
+                    Line::from(format!("    {}", l)),
+                    width as usize,
+                    link_ctx,
+                ));
             }
             if more_count > 0 {
-                out.push(Line::from(Span::styled(
-                    format!("    … {} more lines", more_count),
-                    Style::default().add_modifier(Modifier::DIM),
-                )));
+                out.push((
+                    Line::from(Span::styled(
+                        format!("    … {} more lines", more_count),
+                        Style::default().add_modifier(Modifier::DIM),
+                    )),
+                    Vec::new(),
+                ));
             }
         }
         if !block.output_text.is_empty() {
-            out.push(Line::from(Span::styled(
-                "  Output:",
-                Style::default().add_modifier(Modifier::DIM),
-            )));
+            out.push((
+                Line::from(Span::styled(
+                    "  Output:",
+                    Style::default().add_modifier(Modifier::DIM),
+                )),
+                Vec::new(),
+            ));
             let (out_lines, more_count) = truncate_tool_text(&block.output_text);
             for l in out_lines {
-                out.extend(wrap_line(Line::from(format!("    {}", l)), width as usize));
+                out.extend(wrap_line_with_links(
+                    Line::from(format!("    {}", l)),
+                    width as usize,
+                    link_ctx,
+                ));
             }
             if more_count > 0 {
-                out.push(Line::from(Span::styled(
-                    format!("    … {} more lines", more_count),
-                    Style::default().add_modifier(Modifier::DIM),
-                )));
+                out.push((
+                    Line::from(Span::styled(
+                        format!("    … {} more lines", more_count),
+                        Style::default().add_modifier(Modifier::DIM),
+                    )),
+                    Vec::new(),
+                ));
             }
         }
     }
@@ -2180,7 +2446,7 @@ fn format_mcp_launch_notices(result: &Value) -> Vec<Notice> {
     notices
 }
 
-fn render_notice(block: &Block, width: u16) -> Vec<Line<'static>> {
+fn render_notice(block: &Block, width: u16, link_ctx: &mut LinkCtx) -> Vec<WrappedRow> {
     let (prefix_style, text_style) = match block.notice.as_ref().map(|n| n.kind) {
         Some(NoticeKind::Error) => (
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
@@ -2201,7 +2467,7 @@ fn render_notice(block: &Block, width: u16) -> Vec<Line<'static>> {
         Span::styled("[honk] ".to_string(), prefix_style),
         Span::styled(block.text.clone(), text_style),
     ];
-    wrap_line(Line::from(spans), width as usize)
+    wrap_line_with_links(Line::from(spans), width as usize, link_ctx)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2230,6 +2496,18 @@ impl Viewport {
         width: u16,
         height: usize,
     ) -> Vec<Line<'static>> {
+        self.visible_lines_with_links(transcript, width, height)
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect()
+    }
+
+    pub fn visible_lines_with_links(
+        &mut self,
+        transcript: &mut Transcript,
+        width: u16,
+        height: usize,
+    ) -> Vec<(Line<'static>, Vec<HyperlinkSpan>)> {
         if transcript.blocks.is_empty() || height == 0 {
             return Vec::new();
         }
@@ -2280,7 +2558,7 @@ impl Viewport {
             if b_start >= v_end {
                 break;
             }
-            let lines = transcript.render_block(i, width);
+            let (lines, links) = transcript.render_block_with_links(i, width);
             let slice_start = v_start.saturating_sub(b_start);
             let slice_end = if v_end < b_end {
                 v_end - b_start
@@ -2289,8 +2567,11 @@ impl Viewport {
             };
             if slice_start < lines.len() {
                 let end = slice_end.min(lines.len());
-                for l in &lines[slice_start..end] {
-                    out.push(l.clone());
+                for row_idx in slice_start..end {
+                    out.push((
+                        lines[row_idx].clone(),
+                        links.get(row_idx).cloned().unwrap_or_default(),
+                    ));
                 }
             }
         }
@@ -3262,36 +3543,46 @@ mod tests {
 
     #[test]
     fn test_render_thought_title_singular_and_empty() {
+        let render = |raw: &str, expanded: bool, w: u16| -> Vec<Line<'static>> {
+            let mut ctx = LinkCtx {
+                seed: 0,
+                next_occ: 0,
+            };
+            render_thought(raw, expanded, w, &mut ctx)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect()
+        };
         // A leading **Title** paragraph becomes the header, as in opencode.
         let raw = "**Checking the plan**\n\nOne line of reasoning.\n";
-        let lines = render_thought(raw, true, 80);
+        let lines = render(raw, true, 80);
         assert_eq!(plain(&lines[0]), "- Thought: Checking the plan");
         assert_eq!(lines.len(), 2);
         assert_eq!(plain(&lines[1]), "One line of reasoning.");
-        let lines = render_thought(raw, false, 80);
+        let lines = render(raw, false, 80);
         assert_eq!(lines.len(), 1);
         assert_eq!(plain(&lines[0]), "+ Thought: Checking the plan · 1 line");
 
         // A title alone, no body
-        let lines = render_thought("**Only a title**", false, 80);
+        let lines = render("**Only a title**", false, 80);
         assert_eq!(plain(&lines[0]), "+ Thought: Only a title");
 
         // Bold text that is not a standalone paragraph stays in the body.
-        let lines = render_thought("**Note** this is inline\n", true, 80);
+        let lines = render("**Note** this is inline\n", true, 80);
         assert_eq!(plain(&lines[0]), "- Thought");
         assert_eq!(plain(&lines[1]), "**Note** this is inline");
 
         // Extra blank lines after the title are dropped; '*' or blank titles aren't titles.
-        let lines = render_thought("**T**\n\n\n\nbody\n", false, 80);
+        let lines = render("**T**\n\n\n\nbody\n", false, 80);
         assert_eq!(plain(&lines[0]), "+ Thought: T · 1 line");
-        let lines = render_thought("**a*b**\n\nx", false, 80);
+        let lines = render("**a*b**\n\nx", false, 80);
         assert_eq!(plain(&lines[0]), "+ Thought · 3 lines");
-        let lines = render_thought("**   **\n\nx", false, 80);
+        let lines = render("**   **\n\nx", false, 80);
         assert_eq!(plain(&lines[0]), "+ Thought · 3 lines");
 
         // No text at all (a provider that withholds thinking)
         for expanded in [true, false] {
-            let lines = render_thought("", expanded, 80);
+            let lines = render("", expanded, 80);
             assert_eq!(lines.len(), 1);
             assert!(plain(&lines[0]).ends_with("Thought (no text)"));
         }
