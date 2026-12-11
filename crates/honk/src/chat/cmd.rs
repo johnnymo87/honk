@@ -779,7 +779,10 @@ impl ChatCore {
         if force {
             effects.push(Effect::Notify {
                 method: "session/cancel".into(),
-                params: json!({"sessionId": self.session_id}),
+                params: json!({
+                    "sessionId": self.session_id,
+                    "_meta": { "honk": { "reason": "honk /cancel!" } },
+                }),
             });
             effects.push(Effect::Notice(Notice::info("cancelling turn...")));
             return;
@@ -795,7 +798,10 @@ impl ChatCore {
         if self.run_ownership == Ownership::Own {
             effects.push(Effect::Notify {
                 method: "session/cancel".into(),
-                params: json!({"sessionId": self.session_id}),
+                params: json!({
+                    "sessionId": self.session_id,
+                    "_meta": { "honk": { "reason": "honk /cancel" } },
+                }),
             });
             effects.push(Effect::Notice(Notice::info("cancelling turn...")));
         } else if self.run_state.is_running() || self.prompt_sent.is_some() {

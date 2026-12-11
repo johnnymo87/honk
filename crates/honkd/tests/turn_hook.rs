@@ -585,3 +585,132 @@ async fn turn_hook_reports_usage_in_turn_ended() {
         "turn.ended must carry usage equal to last usage_update emitted"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_with_reason_propagates_and_logs_info() {
+    let fake = FakeGoose::start().await;
+    fake.advertise_patched(true);
+
+    let hook = HookStub::start().await;
+
+    let h = Honkd::spawn(
+        &fake.url(),
+        fake.secret_file(),
+        &[
+            "--turn-hook-url",
+            &hook.url(),
+            "--turn-hook-retry-secs",
+            "5",
+        ],
+    )
+    .await;
+
+    let mut v = Viewer::connect(&h).await;
+    let sid = new_session(&mut v, ".").await;
+
+    fake.script_prompt(vec!["chunk".to_string(); 50]);
+
+    let p_id = v
+        .request(
+            "session/prompt",
+            prompt_params(&sid, "test cancel with reason", Some("c-reason-1")),
+        )
+        .await;
+
+    v.wait_for(|f| {
+        f.pointer("/params/update/_meta/goose/activeRunId")
+            .and_then(Value::as_str)
+            .is_some()
+    })
+    .await;
+
+    v.call(
+        "session/cancel",
+        json!({
+            "sessionId": &sid,
+            "_meta": { "honk": { "reason": "stall-watch timeout" } }
+        }),
+    )
+    .await;
+
+    let resp = v.response(&p_id).await;
+    assert_eq!(resp["result"]["stopReason"], "cancelled");
+    assert_eq!(
+        resp["result"]["_meta"]["honk"]["cancel_reason"],
+        "stall-watch timeout"
+    );
+
+    let events = hook.wait_for_events(2, Duration::from_secs(5)).await;
+    assert_eq!(events.len(), 2, "expected 2 events: {events:?}");
+    assert_eq!(events[1].1["type"], "turn.ended");
+    assert_eq!(events[1].1["stop_reason"], "cancelled");
+    assert_eq!(events[1].1["cancel_reason"], "stall-watch timeout");
+    assert!(events[1].1.get("honk_reason").is_none());
+
+    let stderr = h.stderr_text();
+    assert!(
+        stderr.contains("session/cancel received")
+            && stderr.contains(&sid)
+            && stderr.contains("stall-watch timeout"),
+        "expected INFO log for session/cancel in honkd stderr, got:\n{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_without_reason_omits_cancel_reason_and_logs_info() {
+    let fake = FakeGoose::start().await;
+    fake.advertise_patched(true);
+
+    let hook = HookStub::start().await;
+
+    let h = Honkd::spawn(
+        &fake.url(),
+        fake.secret_file(),
+        &[
+            "--turn-hook-url",
+            &hook.url(),
+            "--turn-hook-retry-secs",
+            "5",
+        ],
+    )
+    .await;
+
+    let mut v = Viewer::connect(&h).await;
+    let sid = new_session(&mut v, ".").await;
+
+    fake.script_prompt(vec!["chunk".to_string(); 50]);
+
+    let p_id = v
+        .request(
+            "session/prompt",
+            prompt_params(&sid, "test cancel no reason", Some("c-noreason-1")),
+        )
+        .await;
+
+    v.wait_for(|f| {
+        f.pointer("/params/update/_meta/goose/activeRunId")
+            .and_then(Value::as_str)
+            .is_some()
+    })
+    .await;
+
+    v.call("session/cancel", json!({ "sessionId": &sid })).await;
+
+    let resp = v.response(&p_id).await;
+    assert_eq!(resp["result"]["stopReason"], "cancelled");
+    assert!(resp.pointer("/result/_meta/honk/cancel_reason").is_none());
+
+    let events = hook.wait_for_events(2, Duration::from_secs(5)).await;
+    assert_eq!(events.len(), 2, "expected 2 events: {events:?}");
+    assert_eq!(events[1].1["type"], "turn.ended");
+    assert_eq!(events[1].1["stop_reason"], "cancelled");
+    assert!(events[1].1.get("cancel_reason").is_none());
+
+    let stderr = h.stderr_text();
+    assert!(
+        stderr.contains("session/cancel received")
+            && stderr.contains(&sid)
+            && stderr.contains("\"reason\":\"unknown\""),
+        "expected INFO log for session/cancel with reason=unknown in honkd stderr, got:\n{stderr}"
+    );
+}
