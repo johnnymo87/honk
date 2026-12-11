@@ -31,7 +31,10 @@ fn inject_cancel_reason(res: &mut Value, reason: &str) {
     };
     if let Some(meta) = obj.get_mut("_meta").and_then(Value::as_object_mut) {
         if let Some(honk) = meta.get_mut("honk").and_then(Value::as_object_mut) {
-            honk.insert("cancel_reason".to_string(), Value::String(reason.to_string()));
+            honk.insert(
+                "cancel_reason".to_string(),
+                Value::String(reason.to_string()),
+            );
         } else {
             meta.insert(
                 "honk".to_string(),
@@ -365,10 +368,8 @@ impl TurnCore {
                     .and_then(Value::as_str)
                     .map(|s| s.to_string())
             };
-            let is_cancelled = frame
-                .pointer("/result/stopReason")
-                .and_then(Value::as_str)
-                == Some("cancelled");
+            let is_cancelled =
+                frame.pointer("/result/stopReason").and_then(Value::as_str) == Some("cancelled");
             let cancel_reason = if is_cancelled {
                 inf.cancel_reason.clone()
             } else {
