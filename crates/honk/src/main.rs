@@ -456,7 +456,8 @@ struct ListArgs {
     #[arg(long)]
     no_archived: bool,
 
-    /// Only return these comma-separated session IDs (stops paginating once all are found)
+    /// Only return these comma-separated session IDs in list order (newest first).
+    /// Stops paginating once all are found; pair with --since to bound scans if an ID may not exist.
     #[arg(long, value_name = "ID,...")]
     ids: Option<String>,
 

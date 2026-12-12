@@ -1231,3 +1231,124 @@ async fn test_client_list_sessions_empty_ids_makes_no_rpc() {
     drop(client);
     server_handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_client_list_sessions_ids_with_exclude_archived_still_stops_early() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = accept_test_ws(listener, |mut ws| {
+        Box::pin(async move {
+            handle_initialize(&mut ws).await;
+
+            let msg1 = ws.next().await.unwrap().unwrap();
+            let v1: Value = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": v1["id"],
+                    "result": {
+                        "sessions": [
+                            {"sessionId": "ses_live", "title": "L", "cwd": "/c"},
+                            {"sessionId": "ses_arch", "title": "A", "cwd": "/c", "_meta": {"archivedAt": "2026-12-10T00:00:00Z"}}
+                        ],
+                        "nextCursor": "cur_2_must_not_be_fetched"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let next = ws.next().await;
+            assert!(
+                !matches!(next, Some(Ok(Message::Text(_)))),
+                "expected client to stop after page 1 even when a wanted id was archived, got: {next:?}"
+            );
+        })
+    })
+    .await;
+
+    let mut client = Client::connect(&addr.to_string(), "test-secret-123")
+        .await
+        .unwrap();
+
+    let sessions = client
+        .list_sessions_with(ListOpts {
+            ids: Some(vec!["ses_live".into(), "ses_arch".into()]),
+            exclude_archived: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let ids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(ids, vec!["ses_live"]);
+
+    drop(client);
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_client_list_sessions_ids_with_since_stops_at_cutoff() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = accept_test_ws(listener, |mut ws| {
+        Box::pin(async move {
+            handle_initialize(&mut ws).await;
+
+            let msg1 = ws.next().await.unwrap().unwrap();
+            let v1: Value = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": v1["id"],
+                    "result": {
+                        "sessions": [
+                            {"sessionId": "ses_new", "title": "N", "cwd": "/c", "_meta": {"lastMessageAt": "2026-12-11T00:00:00Z"}},
+                            {"sessionId": "ses_old", "title": "O", "cwd": "/c", "_meta": {"lastMessageAt": "2026-12-01T00:00:00Z"}}
+                        ],
+                        "nextCursor": "cur_2_must_not_be_fetched"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let next = ws.next().await;
+            assert!(
+                !matches!(next, Some(Ok(Message::Text(_)))),
+                "expected client to stop at --since cutoff even when missing ids remain, got: {next:?}"
+            );
+        })
+    })
+    .await;
+
+    let mut client = Client::connect(&addr.to_string(), "test-secret-123")
+        .await
+        .unwrap();
+
+    let cutoff = honk::client::parse_rfc3339_unix("2026-12-10T00:00:00Z").unwrap();
+    let sessions = client
+        .list_sessions_with(ListOpts {
+            ids: Some(vec![
+                "ses_new".into(),
+                "ses_old".into(),
+                "ses_missing".into(),
+            ]),
+            since_unix: Some(cutoff),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let ids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(ids, vec!["ses_new"]);
+
+    drop(client);
+    server_handle.await.unwrap();
+}

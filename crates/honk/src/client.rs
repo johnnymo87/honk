@@ -181,30 +181,35 @@ pub fn parse_rfc3339_unix(s: &str) -> Option<i64> {
 /// Parse a human duration like `30s`, `15m`, `48h`, `7d`, `2w` into seconds.
 pub fn parse_duration_secs(s: &str) -> Result<u64, String> {
     let s = s.trim();
-    if s.len() < 2 {
+    let Some((last_idx, unit)) = s.char_indices().last() else {
+        return Err(format!(
+            "invalid duration '{s}': expected <number><s|m|h|d|w> (e.g. 48h, 7d)"
+        ));
+    };
+    let num_str = &s[..last_idx];
+    if num_str.is_empty() {
         return Err(format!(
             "invalid duration '{s}': expected <number><s|m|h|d|w> (e.g. 48h, 7d)"
         ));
     }
-    let (num_str, unit) = s.split_at(s.len() - 1);
+    let mult: u64 = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
+        'w' => 7 * 86_400,
+        _ => {
+            return Err(format!(
+                "invalid duration '{s}': expected <number><s|m|h|d|w> (e.g. 48h, 7d)"
+            ));
+        }
+    };
     let n: u64 = num_str.parse().map_err(|_| {
         format!("invalid duration '{s}': expected <number><s|m|h|d|w> (e.g. 48h, 7d)")
     })?;
     if n == 0 {
         return Err("duration must be greater than zero".to_string());
     }
-    let mult: u64 = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        "w" => 7 * 86_400,
-        _ => {
-            return Err(format!(
-                "invalid duration unit '{unit}' in '{s}': expected s, m, h, d, or w"
-            ));
-        }
-    };
     n.checked_mul(mult)
         .ok_or_else(|| format!("duration '{s}' is too large"))
 }
@@ -759,6 +764,9 @@ mod tests {
         assert!(parse_duration_secs("").is_err());
         assert!(parse_duration_secs("7x").is_err());
         assert!(parse_duration_secs("-5h").is_err());
+        assert!(parse_duration_secs("48").is_err());
+        assert!(parse_duration_secs("5µ").is_err());
+        assert!(parse_duration_secs("é").is_err());
     }
 
     #[test]
