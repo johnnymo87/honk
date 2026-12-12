@@ -965,6 +965,7 @@ async fn test_client_list_sessions_respects_max_pages() {
         .list_sessions_with(ListOpts {
             cwd: None,
             max_pages: 1,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -972,5 +973,382 @@ async fn test_client_list_sessions_respects_max_pages() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].session_id, "ses_p1");
 
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_client_list_sessions_limit_stops_pagination_and_excludes_archived() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = accept_test_ws(listener, |mut ws| {
+        Box::pin(async move {
+            handle_initialize(&mut ws).await;
+
+            // Page 1: 1 archived + 2 live (limit=2 must stop after page 1!)
+            let msg1 = ws.next().await.unwrap().unwrap();
+            let v1: Value = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
+            assert_eq!(v1["method"], "session/list");
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": v1["id"],
+                    "result": {
+                        "sessions": [
+                            {"sessionId": "ses_arch", "title": "Arch", "cwd": "/c", "_meta": {"archivedAt": "2026-12-10T00:00:00Z"}},
+                            {"sessionId": "ses_1", "title": "S1", "cwd": "/c"},
+                            {"sessionId": "ses_2", "title": "S2", "cwd": "/c"},
+                            {"sessionId": "ses_3", "title": "S3", "cwd": "/c"}
+                        ],
+                        "nextCursor": "page_2_must_not_be_fetched"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Client must NOT ask for page 2; stream closes on drop
+            let next = ws.next().await;
+            assert!(
+                !matches!(next, Some(Ok(Message::Text(_)))),
+                "expected client to stop after page 1, got: {next:?}"
+            );
+        })
+    })
+    .await;
+
+    let mut client = Client::connect(&addr.to_string(), "test-secret-123")
+        .await
+        .unwrap();
+
+    let sessions = client
+        .list_sessions_with(ListOpts {
+            limit: Some(2),
+            exclude_archived: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let ids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(ids, vec!["ses_1", "ses_2"]);
+
+    drop(client);
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_client_list_sessions_since_stops_pagination_at_cutoff() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = accept_test_ws(listener, |mut ws| {
+        Box::pin(async move {
+            handle_initialize(&mut ws).await;
+
+            // Page 1: both entries newer than cutoff -> must fetch page 2
+            let msg1 = ws.next().await.unwrap().unwrap();
+            let v1: Value = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": v1["id"],
+                    "result": {
+                        "sessions": [
+                            {"sessionId": "ses_new1", "title": "N1", "cwd": "/c", "_meta": {"lastMessageAt": "2026-12-12T00:00:00Z"}},
+                            {"sessionId": "ses_new2", "title": "N2", "cwd": "/c", "updatedAt": "2026-12-11T12:00:00Z"}
+                        ],
+                        "nextCursor": "cur_2"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Page 2: one entry at cutoff, one older -> must stop after page 2
+            let msg2 = ws.next().await.unwrap().unwrap();
+            let v2: Value = serde_json::from_str(msg2.to_text().unwrap()).unwrap();
+            assert_eq!(v2["params"]["cursor"], "cur_2");
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": v2["id"],
+                    "result": {
+                        "sessions": [
+                            {"sessionId": "ses_edge", "title": "E", "cwd": "/c", "_meta": {"lastMessageAt": "2026-12-10T00:00:00Z"}},
+                            {"sessionId": "ses_old", "title": "O", "cwd": "/c", "_meta": {"lastMessageAt": "2026-12-09T23:59:59Z"}}
+                        ],
+                        "nextCursor": "cur_3_must_not_be_fetched"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let next = ws.next().await;
+            assert!(
+                !matches!(next, Some(Ok(Message::Text(_)))),
+                "expected client to stop after page 2, got: {next:?}"
+            );
+        })
+    })
+    .await;
+
+    let mut client = Client::connect(&addr.to_string(), "test-secret-123")
+        .await
+        .unwrap();
+
+    let cutoff = honk::client::parse_rfc3339_unix("2026-12-10T00:00:00Z").unwrap();
+    let sessions = client
+        .list_sessions_with(ListOpts {
+            since_unix: Some(cutoff),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let ids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(ids, vec!["ses_new1", "ses_new2", "ses_edge"]);
+
+    drop(client);
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_client_list_sessions_ids_stops_early_when_all_found() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = accept_test_ws(listener, |mut ws| {
+        Box::pin(async move {
+            handle_initialize(&mut ws).await;
+
+            let msg1 = ws.next().await.unwrap().unwrap();
+            let v1: Value = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": v1["id"],
+                    "result": {
+                        "sessions": [
+                            {"sessionId": "ses_a", "title": "A", "cwd": "/c"},
+                            {"sessionId": "ses_other", "title": "O", "cwd": "/c"}
+                        ],
+                        "nextCursor": "cur_2"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let msg2 = ws.next().await.unwrap().unwrap();
+            let v2: Value = serde_json::from_str(msg2.to_text().unwrap()).unwrap();
+            assert_eq!(v2["params"]["cursor"], "cur_2");
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": v2["id"],
+                    "result": {
+                        "sessions": [
+                            {"sessionId": "ses_b", "title": "B", "cwd": "/c"}
+                        ],
+                        "nextCursor": "cur_3_must_not_be_fetched"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let next = ws.next().await;
+            assert!(
+                !matches!(next, Some(Ok(Message::Text(_)))),
+                "expected client to stop after finding all ids on page 2, got: {next:?}"
+            );
+        })
+    })
+    .await;
+
+    let mut client = Client::connect(&addr.to_string(), "test-secret-123")
+        .await
+        .unwrap();
+
+    let sessions = client
+        .list_sessions_with(ListOpts {
+            ids: Some(vec!["ses_a".into(), "ses_b".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let ids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(ids, vec!["ses_a", "ses_b"]);
+
+    drop(client);
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_client_list_sessions_empty_ids_makes_no_rpc() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = accept_test_ws(listener, |mut ws| {
+        Box::pin(async move {
+            handle_initialize(&mut ws).await;
+            let next = ws.next().await;
+            assert!(
+                !matches!(next, Some(Ok(Message::Text(_)))),
+                "expected zero session/list RPCs for empty ids, got: {next:?}"
+            );
+        })
+    })
+    .await;
+
+    let mut client = Client::connect(&addr.to_string(), "test-secret-123")
+        .await
+        .unwrap();
+
+    let sessions = client
+        .list_sessions_with(ListOpts {
+            ids: Some(vec![]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert!(sessions.is_empty());
+
+    drop(client);
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_client_list_sessions_ids_with_exclude_archived_still_stops_early() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = accept_test_ws(listener, |mut ws| {
+        Box::pin(async move {
+            handle_initialize(&mut ws).await;
+
+            let msg1 = ws.next().await.unwrap().unwrap();
+            let v1: Value = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": v1["id"],
+                    "result": {
+                        "sessions": [
+                            {"sessionId": "ses_live", "title": "L", "cwd": "/c"},
+                            {"sessionId": "ses_arch", "title": "A", "cwd": "/c", "_meta": {"archivedAt": "2026-12-10T00:00:00Z"}}
+                        ],
+                        "nextCursor": "cur_2_must_not_be_fetched"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let next = ws.next().await;
+            assert!(
+                !matches!(next, Some(Ok(Message::Text(_)))),
+                "expected client to stop after page 1 even when a wanted id was archived, got: {next:?}"
+            );
+        })
+    })
+    .await;
+
+    let mut client = Client::connect(&addr.to_string(), "test-secret-123")
+        .await
+        .unwrap();
+
+    let sessions = client
+        .list_sessions_with(ListOpts {
+            ids: Some(vec!["ses_live".into(), "ses_arch".into()]),
+            exclude_archived: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let ids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(ids, vec!["ses_live"]);
+
+    drop(client);
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_client_list_sessions_ids_with_since_stops_at_cutoff() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = accept_test_ws(listener, |mut ws| {
+        Box::pin(async move {
+            handle_initialize(&mut ws).await;
+
+            let msg1 = ws.next().await.unwrap().unwrap();
+            let v1: Value = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": v1["id"],
+                    "result": {
+                        "sessions": [
+                            {"sessionId": "ses_new", "title": "N", "cwd": "/c", "_meta": {"lastMessageAt": "2026-12-11T00:00:00Z"}},
+                            {"sessionId": "ses_old", "title": "O", "cwd": "/c", "_meta": {"lastMessageAt": "2026-12-01T00:00:00Z"}}
+                        ],
+                        "nextCursor": "cur_2_must_not_be_fetched"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let next = ws.next().await;
+            assert!(
+                !matches!(next, Some(Ok(Message::Text(_)))),
+                "expected client to stop at --since cutoff even when missing ids remain, got: {next:?}"
+            );
+        })
+    })
+    .await;
+
+    let mut client = Client::connect(&addr.to_string(), "test-secret-123")
+        .await
+        .unwrap();
+
+    let cutoff = honk::client::parse_rfc3339_unix("2026-12-10T00:00:00Z").unwrap();
+    let sessions = client
+        .list_sessions_with(ListOpts {
+            ids: Some(vec![
+                "ses_new".into(),
+                "ses_old".into(),
+                "ses_missing".into(),
+            ]),
+            since_unix: Some(cutoff),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let ids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(ids, vec!["ses_new"]);
+
+    drop(client);
     server_handle.await.unwrap();
 }

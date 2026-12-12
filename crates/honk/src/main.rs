@@ -444,6 +444,23 @@ struct ListArgs {
     #[arg(long)]
     cwd: Option<PathBuf>,
 
+    /// Maximum number of matching sessions to return (stops paginating early)
+    #[arg(long, value_parser = parse_list_limit)]
+    limit: Option<usize>,
+
+    /// Only return sessions with activity within this duration (e.g. 48h, 7d, 2w; stops paginating early)
+    #[arg(long, value_parser = honk::client::parse_duration_secs)]
+    since: Option<u64>,
+
+    /// Exclude archived sessions
+    #[arg(long)]
+    no_archived: bool,
+
+    /// Only return these comma-separated session IDs in list order (newest first).
+    /// Stops paginating once all are found; pair with --since to bound scans if an ID may not exist.
+    #[arg(long, value_name = "ID,...")]
+    ids: Option<String>,
+
     /// Print one JSON array instead of text lines. Each object has sessionId,
     /// title, cwd, held, running, updatedAt, lastMessageAt, archivedAt,
     /// sessionType, hasRecipe, pendingRequests and lastError (unknown values are null).
@@ -456,6 +473,16 @@ struct ListArgs {
     /// Secret auth token (defaults to $HONK_SECRET or state file)
     #[arg(long)]
     secret: Option<String>,
+}
+
+fn parse_list_limit(s: &str) -> Result<usize, String> {
+    let n: usize = s
+        .parse()
+        .map_err(|_| format!("invalid --limit `{s}`: must be an integer >= 1"))?;
+    if n < 1 {
+        return Err(format!("invalid --limit `{s}`: must be >= 1"));
+    }
+    Ok(n)
 }
 
 fn parse_max_turns(s: &str) -> Result<u32, String> {
@@ -607,8 +634,26 @@ async fn main() -> anyhow::Result<()> {
             let secret = resolve_secret(args.secret.as_deref())?;
             let mut client = Client::connect(&args.url, &secret).await?;
             let cwd = args.cwd.as_deref().map(resolve_list_cwd);
+            let since_unix = args.since.map(|secs| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                now.saturating_sub(secs.min(i64::MAX as u64) as i64)
+            });
+            let ids = args.ids.as_deref().map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            });
             let opts = honk::ListOpts {
                 cwd,
+                limit: args.limit,
+                since_unix,
+                exclude_archived: args.no_archived,
+                ids,
                 ..Default::default()
             };
             let sessions = client.list_sessions_with(opts).await?;
@@ -1549,5 +1594,37 @@ mod tests {
             o2.default_model_cmd,
             Some(PathBuf::from("/bin/default-model-cmd"))
         );
+    }
+
+    #[test]
+    fn test_list_args_parsing() {
+        let cli = Cli::try_parse_from([
+            "honk",
+            "list",
+            "--json",
+            "--limit",
+            "150",
+            "--since",
+            "14d",
+            "--no-archived",
+            "--ids",
+            "20261212_1,20261212_2",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::List(args) => {
+                assert!(args.json);
+                assert_eq!(args.limit, Some(150));
+                assert_eq!(args.since, Some(14 * 86_400));
+                assert!(args.no_archived);
+                assert_eq!(args.ids.as_deref(), Some("20261212_1,20261212_2"));
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+
+        // Zero limit and zero/invalid duration are rejected
+        assert!(Cli::try_parse_from(["honk", "list", "--limit", "0"]).is_err());
+        assert!(Cli::try_parse_from(["honk", "list", "--since", "0h"]).is_err());
+        assert!(Cli::try_parse_from(["honk", "list", "--since", "bad"]).is_err());
     }
 }
