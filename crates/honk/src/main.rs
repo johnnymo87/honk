@@ -32,6 +32,8 @@ enum Commands {
     /// Start a goose session headlessly: tag, register with pigeon, prompt, detach
     #[command(long_about = LAUNCH_LONG_ABOUT)]
     Launch(LaunchArgs),
+    /// Steer text into a session's currently running turn through honkd
+    Steer(SteerArgs),
 }
 
 const LAUNCH_LONG_ABOUT: &str = "\
@@ -39,8 +41,9 @@ Start a goose session headlessly, the goose analogue of opencode-launch.
 
 Creates the session through honkd with swarm tools on, tags it in session-tags \
 as goose:<id>, registers it with pigeon (a chat channel, notify on, honkd as \
-its push endpoint, so swarm_send reaches it), sends the prompt, and exits while \
-the turn runs.
+its push endpoint, so swarm_send reaches it), submits the first prompt through \
+pigeon (falling back to honkd directly on older pigeon daemons) so pigeon owns \
+the launch turn and can steer swarm mail into it, and exits while the turn runs.
 
 Auto-attach: after the prompt, unless opted out, spawns \
 `oc-auto-attach [--tmux-session <name>] goose:<id>` in the background to open \
@@ -133,6 +136,87 @@ struct LaunchArgs {
     /// Target tmux session for auto-attach [default: nvim's session]
     #[arg(long = "tmux-session")]
     tmux_session: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct SteerArgs {
+    /// Session ID to steer (native goose id, e.g. 20261215_1, or pigeon gse_… id)
+    session: String,
+
+    /// Text to steer into the running turn; `-` reads it from stdin
+    text: String,
+
+    /// Queued swarm message id (`msg_…`) to dismiss in pigeon after steering
+    /// (repeatable), so pigeon does not re-deliver it when the turn ends
+    #[arg(long = "swarm-msg", value_name = "MSG_ID")]
+    swarm_msg: Vec<String>,
+
+    /// pigeon daemon URL (used when resolving a gse_… session id or with --swarm-msg)
+    #[arg(
+        long = "pigeon-url",
+        default_value = "http://127.0.0.1:4731",
+        env = "HONK_PIGEON_URL"
+    )]
+    pigeon_url: String,
+
+    /// File holding pigeon's bearer token [default: /run/secrets/pigeon_daemon_auth_token, if it exists]
+    #[arg(long = "pigeon-token-file", env = "HONK_PIGEON_TOKEN_FILE")]
+    pigeon_token_file: Option<PathBuf>,
+
+    /// honkd WebSocket or HTTP endpoint
+    #[arg(long, default_value = "http://127.0.0.1:4280/acp", env = "HONK_URL")]
+    url: String,
+
+    /// Secret auth token (defaults to $HONK_SECRET or state file)
+    #[arg(long)]
+    secret: Option<String>,
+}
+
+fn steer_opts(
+    args: SteerArgs,
+    read_stdin: impl FnOnce() -> std::io::Result<String>,
+) -> anyhow::Result<honk::steer::SteerOpts> {
+    let session = args.session.trim().to_string();
+    if session.is_empty() {
+        anyhow::bail!("session id is empty");
+    }
+    let text = if args.text == "-" {
+        read_stdin().map_err(|e| anyhow::anyhow!("reading steer text from stdin: {e}"))?
+    } else {
+        args.text
+    };
+    if text.trim().is_empty() {
+        anyhow::bail!("the steer text is empty");
+    }
+    let mut swarm_msgs = Vec::with_capacity(args.swarm_msg.len());
+    for raw in args.swarm_msg {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--swarm-msg id is empty");
+        }
+        swarm_msgs.push(trimmed.to_string());
+    }
+    if swarm_msgs.len() > 100 {
+        anyhow::bail!("at most 100 --swarm-msg ids may be passed at once");
+    }
+    let token_file = args.pigeon_token_file.or_else(|| {
+        let p = PathBuf::from(DEFAULT_PIGEON_TOKEN_FILE);
+        p.is_file().then_some(p)
+    });
+    let pigeon = honk::pigeon::PigeonSettings {
+        url: args.pigeon_url,
+        token_file,
+    };
+    let secret = resolve_secret(args.secret.as_deref())?;
+    Ok(honk::steer::SteerOpts {
+        session,
+        text,
+        honk_url: args.url,
+        secret,
+        pigeon,
+        swarm_msgs,
+        timeouts: honk::steer::SteerTimeouts::default(),
+    })
 }
 
 /// Where cloudbox keeps pigeon's daemon token (honkd reads the same file). The
@@ -761,6 +845,17 @@ async fn main() -> anyhow::Result<()> {
             use std::io::Write;
             let _ = std::io::stdout().flush();
             std::process::exit(code);
+        }
+        Commands::Steer(args) => {
+            let opts = steer_opts(args, || std::io::read_to_string(std::io::stdin()))?;
+            let outcome = honk::steer::run(&opts).await?;
+            if let Some(warn) = &outcome.ack_warning {
+                eprintln!(
+                    "honk steer: warning: steered session {}, but {warn}",
+                    outcome.session_id
+                );
+            }
+            println!("{}", outcome.line());
         }
     }
     Ok(())
@@ -1626,5 +1721,56 @@ mod tests {
         assert!(Cli::try_parse_from(["honk", "list", "--limit", "0"]).is_err());
         assert!(Cli::try_parse_from(["honk", "list", "--since", "0h"]).is_err());
         assert!(Cli::try_parse_from(["honk", "list", "--since", "bad"]).is_err());
+    }
+
+    #[test]
+    fn test_steer_args_and_stdin_parsing() {
+        let cli = Cli::try_parse_from([
+            "honk",
+            "steer",
+            "--secret",
+            "s3cret",
+            "--swarm-msg",
+            "msg_1",
+            "--swarm-msg",
+            "msg_2",
+            "gse_abc",
+            "-",
+        ])
+        .unwrap();
+        let Commands::Steer(args) = cli.command else {
+            panic!("expected Steer");
+        };
+        let opts = steer_opts(args, || Ok("from stdin\n".to_string())).unwrap();
+        assert_eq!(opts.session, "gse_abc");
+        assert_eq!(opts.text, "from stdin\n");
+        assert_eq!(opts.swarm_msgs, vec!["msg_1", "msg_2"]);
+
+        // Empty stdin is rejected
+        let cli = Cli::try_parse_from(["honk", "steer", "--secret", "s3cret", "20261215_1", "-"])
+            .unwrap();
+        let Commands::Steer(args) = cli.command else {
+            panic!("expected Steer");
+        };
+        let err = steer_opts(args, || Ok("   \n".to_string())).unwrap_err();
+        assert!(err.to_string().contains("steer text is empty"), "{err}");
+
+        // Empty --swarm-msg is rejected
+        let cli = Cli::try_parse_from([
+            "honk",
+            "steer",
+            "--secret",
+            "s3cret",
+            "--swarm-msg",
+            "  ",
+            "20261215_1",
+            "hi",
+        ])
+        .unwrap();
+        let Commands::Steer(args) = cli.command else {
+            panic!("expected Steer");
+        };
+        let err = steer_opts(args, || unreachable!()).unwrap_err();
+        assert!(err.to_string().contains("--swarm-msg id is empty"), "{err}");
     }
 }

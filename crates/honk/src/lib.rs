@@ -5,6 +5,7 @@ pub mod launch;
 pub mod octags;
 pub mod pigeon;
 pub mod render;
+pub mod steer;
 pub mod swarm_mcp;
 pub mod tail;
 pub mod tui;

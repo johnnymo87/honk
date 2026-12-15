@@ -40,6 +40,20 @@ pub struct Behaviour {
     pub swarm_scheduled: (StatusCode, Value),
     pub swarm_scheduled_cancel: (StatusCode, Value),
     pub swarm_remote_sessions: (StatusCode, Value),
+    pub goose_prompt: (StatusCode, Value),
+    pub goose_queue_ack: (StatusCode, Value),
+}
+
+impl Behaviour {
+    /// Simulates an older pigeon daemon that lacks `POST /goose/sessions/:id/prompt`
+    /// and `POST /goose/sessions/:id/queue/ack`.
+    pub fn older_pigeon() -> Self {
+        Self {
+            goose_prompt: (StatusCode::NOT_FOUND, json!({"error": "Not found"})),
+            goose_queue_ack: (StatusCode::NOT_FOUND, json!({"error": "Not found"})),
+            ..Default::default()
+        }
+    }
 }
 
 impl Default for Behaviour {
@@ -100,6 +114,25 @@ impl Default for Behaviour {
                     "relay_send": true
                 }),
             ),
+            goose_prompt: (
+                StatusCode::ACCEPTED,
+                json!({
+                    "ok": true,
+                    "session_id": "gse_test",
+                    "command_id": "launch:stub",
+                    "mode": "prompt",
+                    "run_id": "run_pigeon_1"
+                }),
+            ),
+            goose_queue_ack: (
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "session_id": "gse_test",
+                    "dismissed": [],
+                    "not_found": []
+                }),
+            ),
         }
     }
 }
@@ -125,6 +158,8 @@ impl StubPigeon {
         };
         let app = Router::new()
             .route("/goose/sessions", post(register))
+            .route("/goose/sessions/{id}/prompt", post(goose_prompt))
+            .route("/goose/sessions/{id}/queue/ack", post(goose_queue_ack))
             .route("/stop", post(stop))
             .route("/sessions", axum::routing::get(sessions))
             .route("/goose/swarm-mailbox", post(swarm_mailbox))
@@ -198,6 +233,33 @@ async fn register(
 ) -> impl IntoResponse {
     record(&st, "/goose/sessions", &headers, body);
     let (s, v) = st.behaviour.register.clone();
+    (s, axum::Json(v))
+}
+
+async fn goose_prompt(
+    State(st): State<St>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> impl IntoResponse {
+    record(&st, &format!("/goose/sessions/{id}/prompt"), &headers, body);
+    let (s, v) = st.behaviour.goose_prompt.clone();
+    (s, axum::Json(v))
+}
+
+async fn goose_queue_ack(
+    State(st): State<St>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> impl IntoResponse {
+    record(
+        &st,
+        &format!("/goose/sessions/{id}/queue/ack"),
+        &headers,
+        body,
+    );
+    let (s, v) = st.behaviour.goose_queue_ack.clone();
     (s, axum::Json(v))
 }
 
