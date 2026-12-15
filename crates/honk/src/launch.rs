@@ -1136,6 +1136,12 @@ async fn prompt_via_pigeon_or_fallback(
             );
             prompt(client, sid, text, timeout).await
         }
+        Err(pigeon::PromptViaPigeonError::GooseUnavailable) => {
+            eprintln!(
+                "honk launch: pigeon has no goose runner configured (503 goose_unavailable); falling back to direct honkd prompt"
+            );
+            prompt(client, sid, text, timeout).await
+        }
         Err(pigeon::PromptViaPigeonError::Refused(e)) => Err((PromptState::No, e)),
         Err(pigeon::PromptViaPigeonError::Ambiguous(e)) => Err((
             PromptState::Unknown,

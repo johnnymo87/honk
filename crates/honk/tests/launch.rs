@@ -1746,7 +1746,7 @@ async fn pigeon_prompt_502_steer_timeout_is_prompt_unknown() {
 }
 
 #[tokio::test]
-async fn pigeon_prompt_503_goose_unavailable_is_prompt_no() {
+async fn pigeon_prompt_503_goose_unavailable_falls_back_to_direct_honkd_prompt() {
     let pigeon = Behaviour {
         goose_prompt: (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1755,15 +1755,16 @@ async fn pigeon_prompt_503_goose_unavailable_is_prompt_no() {
         ..Behaviour::default()
     };
     let r = rig(Script::default(), pigeon, "", 0).await;
-    let err = run(&opts(&r, TagRequest::Off, None, None))
+    let out = run(&opts(&r, TagRequest::Off, None, None))
         .await
-        .unwrap_err();
+        .expect("503 goose_unavailable should fall back to direct honkd prompt");
 
-    assert_eq!(err.exit_code(), honk::launch::EXIT_PARTIAL);
-    let LaunchError::Partial { launched, .. } = err else {
-        panic!("expected partial");
-    };
-    assert_eq!(launched.prompt, honk::launch::PromptState::No);
+    assert_eq!(out.prompt, honk::launch::PromptState::Ok);
+    assert_eq!(
+        methods(&r),
+        ["initialize", "session/new", "session/prompt"],
+        "must fall back to direct honkd prompt when pigeon has no goose runner"
+    );
 }
 
 #[tokio::test]

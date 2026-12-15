@@ -33,6 +33,9 @@ enum Commands {
     #[command(long_about = LAUNCH_LONG_ABOUT)]
     Launch(LaunchArgs),
     /// Steer text into a session's currently running turn through honkd
+    #[command(
+        long_about = "Steer text into a session's currently running turn through honkd (ACP _goose/unstable/session/steer).\n\nAccepts either a native goose session id (e.g. 20261215_1) or a pigeon gse_… id (resolved via pigeon). Without --swarm-msg, returns once goose accepts the steer into the running turn's queue (goose injects it at the next tool/model boundary; if the turn ends before draining it, goose discards pending steers). With --swarm-msg <id>, stays attached briefly to confirm goose consumed the steer before dismissing the queued swarm message(s) in pigeon."
+    )]
     Steer(SteerArgs),
 }
 
@@ -849,6 +852,12 @@ async fn main() -> anyhow::Result<()> {
         Commands::Steer(args) => {
             let opts = steer_opts(args, || std::io::read_to_string(std::io::stdin()))?;
             let outcome = honk::steer::run(&opts).await?;
+            if !outcome.ack_not_found.is_empty() {
+                eprintln!(
+                    "honk steer: warning: pigeon did not find queued swarm message(s) {} (already delivered or unknown)",
+                    outcome.ack_not_found.join(", ")
+                );
+            }
             if let Some(warn) = &outcome.ack_warning {
                 eprintln!(
                     "honk steer: warning: steered session {}, but {warn}",

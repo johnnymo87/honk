@@ -179,6 +179,9 @@ pub enum PromptViaPigeonError {
     /// (HTTP 404 without `error == "session_not_found"`). Caller should fall
     /// back to prompting honkd directly.
     UnsupportedRoute,
+    /// Pigeon daemon has no goose runner configured (`503 goose_unavailable`).
+    /// Nothing was sent; caller may fall back to prompting honkd directly.
+    GooseUnavailable,
     /// Pigeon definitely did not start the turn.
     Refused(anyhow::Error),
     /// The request was sent and may have started the turn.
@@ -309,6 +312,9 @@ pub async fn prompt_session(
 
     if code == 404 && err_code.as_deref() != Some("session_not_found") {
         return Err(PromptViaPigeonError::UnsupportedRoute);
+    }
+    if code == 503 && err_code.as_deref() == Some("goose_unavailable") {
+        return Err(PromptViaPigeonError::GooseUnavailable);
     }
 
     let err = anyhow::anyhow!("pigeon {path} returned HTTP {code}: {detail}");
