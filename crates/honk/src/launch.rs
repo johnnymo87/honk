@@ -19,8 +19,12 @@
 //! 5. Register it with pigeon (`POST /goose/sessions`: `notify` on, honkd as the
 //!    push-capable `backend_endpoint`) and announce it, which creates its
 //!    pigeon chat channel.
-//! 6. `session/prompt`, wait until honkd shows the turn started, and disconnect.
-//!    A viewer leaving does not cancel a turn in honkd.
+//! 6. Submit the first prompt through pigeon (`POST /goose/sessions/:id/prompt`)
+//!    so pigeon owns the launch turn and can steer swarm mail / Slack replies
+//!    into it; wait until the turn is confirmed started, and disconnect. Falls
+//!    back to prompting honkd directly (`session/prompt`) when the running
+//!    pigeon lacks that route (older pigeon). A viewer leaving does not cancel
+//!    a turn in honkd.
 //!
 //! A failure stops the launch there, except a tag failure, which is reported
 //! after the prompt (the caller can repair a tag, but not resume a launch).
@@ -658,8 +662,10 @@ pub async fn run(opts: &LaunchOpts) -> Result<Launched, LaunchError> {
         );
     }
 
-    let sent = prompt(
+    let sent = prompt_via_pigeon_or_fallback(
         &mut client,
+        &opts.pigeon,
+        &gse,
         &native,
         &opts.prompt,
         opts.timeouts.prompt_confirm,
@@ -1098,6 +1104,118 @@ fn client_req_id(sid: &str) -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("honk-launch-{sid}-{nanos:x}")
+}
+
+/// Submits the first prompt through pigeon (`POST /goose/sessions/:id/prompt`)
+/// so pigeon owns the launch turn. If pigeon returns `UnsupportedRoute` (an
+/// older pigeon daemon without that route), logs one stderr line and falls back
+/// to prompting honkd directly via [`prompt`].
+async fn prompt_via_pigeon_or_fallback(
+    client: &mut Client,
+    pigeon_cfg: &PigeonConfig,
+    gse: &str,
+    sid: &str,
+    text: &str,
+    timeout: Duration,
+) -> Result<(), (PromptState, anyhow::Error)> {
+    let crid = client_req_id(sid);
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    match pigeon::prompt_session(pigeon_cfg, gse, text, &crid, timeout).await {
+        Ok(accepted) => {
+            if accepted.run_id.is_some()
+                || accepted.mode.as_deref() == Some("already-completed")
+            {
+                return Ok(());
+            }
+            wait_for_session_turn_start(client, sid, &accepted, deadline, timeout).await
+        }
+        Err(pigeon::PromptViaPigeonError::UnsupportedRoute) => {
+            eprintln!(
+                "honk launch: pigeon lacks /goose/sessions/:id/prompt (older pigeon); falling back to direct honkd prompt"
+            );
+            prompt(client, sid, text, timeout).await
+        }
+        Err(pigeon::PromptViaPigeonError::GooseUnavailable) => {
+            eprintln!(
+                "honk launch: pigeon has no goose runner configured (503 goose_unavailable); falling back to direct honkd prompt"
+            );
+            prompt(client, sid, text, timeout).await
+        }
+        Err(pigeon::PromptViaPigeonError::Refused(e)) => Err((PromptState::No, e)),
+        Err(pigeon::PromptViaPigeonError::Ambiguous(e)) => Err((
+            PromptState::Unknown,
+            e.context(format!(
+                "the prompt may have been sent to pigeon (client_id {crid}; check with: honk tail {sid}). Do not relaunch the same task"
+            )),
+        )),
+    }
+}
+
+/// Waits on the already-attached honkd viewer for proof that goose started the
+/// turn after pigeon accepted `POST /goose/sessions/:id/prompt` without a `run_id`.
+async fn wait_for_session_turn_start(
+    client: &mut Client,
+    sid: &str,
+    accepted: &pigeon::PromptAccepted,
+    deadline: tokio::time::Instant,
+    total_timeout: Duration,
+) -> Result<(), (PromptState, anyhow::Error)> {
+    let mode = accepted.mode.as_deref().unwrap_or("unknown");
+    let cmd = accepted.command_id.as_deref().unwrap_or("-");
+    let unknown = |what: String| {
+        (
+            PromptState::Unknown,
+            anyhow!(
+                "{what}; pigeon accepted the prompt (mode={mode}, command_id={cmd}) and the turn may still run (check with: honk tail {sid}). Do not relaunch the same task"
+            ),
+        )
+    };
+    let wait = async {
+        loop {
+            let frame = match client.next_frame().await {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    return Err(unknown(
+                        "honkd closed the connection before the turn started".into(),
+                    ));
+                }
+                Err(e) => {
+                    return Err(unknown(format!(
+                        "lost honkd before the turn started: {e:#}"
+                    )));
+                }
+            };
+            if is_any_turn_start(&frame, sid) {
+                return Ok(());
+            }
+        }
+    };
+    match tokio::time::timeout_at(deadline, wait).await {
+        Ok(r) => r,
+        Err(_) => Err(unknown(format!(
+            "goose had not started the turn after {total_timeout:?}"
+        ))),
+    }
+}
+
+fn is_any_turn_start(frame: &Value, sid: &str) -> bool {
+    if frame.get("method").and_then(Value::as_str) != Some("session/update")
+        || frame.pointer("/params/sessionId").and_then(Value::as_str) != Some(sid)
+    {
+        return false;
+    }
+    match frame
+        .pointer("/params/update/sessionUpdate")
+        .and_then(Value::as_str)
+    {
+        Some("user_message_chunk") => true,
+        Some("session_info_update") => frame
+            .pointer("/params/update/_meta/goose/activeRunId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()),
+        _ => false,
+    }
 }
 
 /// Sends the prompt and waits for proof that goose started the turn: honkd's

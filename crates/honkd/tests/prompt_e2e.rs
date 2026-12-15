@@ -510,3 +510,80 @@ async fn test_undo_redo_viewer_routing() {
             .contains("blocked by honkd")
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn honk_steer_cli_steers_active_turn_and_rejects_idle() {
+    let Some(g) = StubGoose::start_or_skip().await else {
+        return;
+    };
+    g.model().push([
+        Turn::Gate(
+            "gate_cli_steer".into(),
+            Box::new(Turn::Text(vec!["steered".into()])),
+        ),
+        Turn::Text(vec!["final".into()]),
+    ]);
+
+    let h = Honkd::spawn(&g.url(), g.secret_file(), &[]).await;
+    let mut v = Viewer::connect(&h).await;
+    let sid = new_session(&mut v, g.cwd().to_str().unwrap()).await;
+
+    let make_opts = |session: &str, text: &str| honk::steer::SteerOpts {
+        session: session.to_string(),
+        text: text.to_string(),
+        honk_url: h.ws_url(),
+        secret: h.secret().to_string(),
+        pigeon: honk::pigeon::PigeonSettings {
+            url: "http://127.0.0.1:1".to_string(),
+            token_file: None,
+        },
+        swarm_msgs: Vec::new(),
+        timeouts: honk::steer::SteerTimeouts::default(),
+    };
+
+    // 1. Idle session: honk steer must fail cleanly with "no active turn running"
+    let idle_err = honk::steer::run(&make_opts(&sid, "too early"))
+        .await
+        .unwrap_err();
+    assert!(
+        idle_err.to_string().contains("no active turn running"),
+        "expected idle error, got: {idle_err:#}"
+    );
+
+    // 2. Unknown session: honk steer must fail cleanly
+    let unknown_err = honk::steer::run(&make_opts("20990101_nonexistent", "hello"))
+        .await
+        .unwrap_err();
+    assert!(
+        unknown_err.to_string().contains("unknown session")
+            || unknown_err.to_string().contains("not found")
+            || unknown_err.to_string().contains("Not found"),
+        "expected unknown-session error, got: {unknown_err:#}"
+    );
+
+    // 3. Start a turn and steer into it from an independent viewer (`honk::steer::run`)
+    let p_id = v
+        .request("session/prompt", prompt_params(&sid, "start", None))
+        .await;
+    v.wait_for(|f| {
+        f.pointer("/params/update/sessionUpdate")
+            .and_then(Value::as_str)
+            == Some("session_info_update")
+            && f.pointer("/params/update/_meta/goose/activeRunId")
+                .and_then(Value::as_str)
+                .is_some()
+    })
+    .await;
+    let active_run = v.blocks.active_run.clone().expect("active run in blocks");
+
+    let outcome = honk::steer::run(&make_opts(&sid, "steer from cli"))
+        .await
+        .expect("honk::steer::run should succeed during active turn");
+    assert_eq!(outcome.session_id, sid);
+    assert_eq!(outcome.run_id, active_run);
+
+    // Open gate so turn completes cleanly
+    g.model().open("gate_cli_steer");
+    let pr = v.response(&p_id).await;
+    assert_eq!(pr["result"]["stopReason"], "end_turn");
+}

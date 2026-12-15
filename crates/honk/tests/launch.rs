@@ -74,6 +74,8 @@ struct FakeHonkd {
     reqs: Arc<Mutex<Vec<Req>>>,
     /// Set once the client closed the socket.
     closed: Arc<Mutex<bool>>,
+    /// Push unsolicited server frames to the connected viewer.
+    push_tx: tokio::sync::mpsc::UnboundedSender<Value>,
 }
 
 async fn fake_honkd(script: Script, tags_log: PathBuf, pigeon: Arc<StubPigeon>) -> FakeHonkd {
@@ -81,11 +83,27 @@ async fn fake_honkd(script: Script, tags_log: PathBuf, pigeon: Arc<StubPigeon>) 
     let url = format!("ws://{}/acp", listener.local_addr().unwrap());
     let reqs = Arc::new(Mutex::new(Vec::new()));
     let closed = Arc::new(Mutex::new(false));
+    let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let (r, c) = (reqs.clone(), closed.clone());
     tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-        while let Some(Ok(msg)) = ws.next().await {
+        loop {
+            let msg = tokio::select! {
+                pushed = push_rx.recv() => {
+                    if let Some(mut f) = pushed {
+                        f["jsonrpc"] = json!("2.0");
+                        if ws.send(Message::Text(f.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                incoming = ws.next() => match incoming {
+                    Some(Ok(m)) => m,
+                    _ => break,
+                }
+            };
             let Message::Text(t) = msg else {
                 if matches!(msg, Message::Close(_)) {
                     break;
@@ -176,7 +194,12 @@ async fn fake_honkd(script: Script, tags_log: PathBuf, pigeon: Arc<StubPigeon>) 
         }
         *c.lock().unwrap() = true;
     });
-    FakeHonkd { url, reqs, closed }
+    FakeHonkd {
+        url,
+        reqs,
+        closed,
+        push_tx,
+    }
 }
 
 /// A session-tags that logs `$1 $2 ...` per call and answers `which` with
@@ -314,9 +337,8 @@ async fn happy_path_tags_registers_then_prompts_and_disconnects() {
             "initialize",
             "session/new",
             "_goose/unstable/session/rename",
-            "session/prompt"
         ],
-        "swarm was on at session/new, so no explicit enable"
+        "swarm was on at session/new, so no explicit enable; first prompt goes via pigeon"
     );
     let reqs = r.honkd.reqs.lock().unwrap().clone();
     assert_eq!(reqs[1].params["cwd"], json!(r.dir.to_string_lossy()));
@@ -328,27 +350,12 @@ async fn happy_path_tags_registers_then_prompts_and_disconnects() {
         reqs[2].params,
         json!({"sessionId": SID, "title": "Fix the thing"})
     );
-    let p = &reqs[3];
-    assert_eq!(
-        p.params["prompt"],
-        json!([{"type": "text", "text": "do the thing"}])
-    );
-    assert!(
-        p.tags_log_then
-            .contains(&format!("set -- Honk goose:{SID}")),
-        "tagged before the prompt: {:?}",
-        p.tags_log_then
-    );
-    assert_eq!(
-        p.pigeon_seen_then, 3,
-        "preflight, registered and announced before the prompt"
-    );
 
     // Explicit tag wins: no `which` for the launcher.
     assert_eq!(tags_log(&r), format!("set -- Honk goose:{SID}\n"));
 
     let seen = r.pigeon.seen();
-    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!(seen.len(), 4, "{seen:?}");
     assert_eq!(seen[0].path, "/sessions", "preflight checks pigeon first");
     assert_eq!(seen[0].auth.as_deref(), Some("Bearer ptok"));
     let seen = &seen[1..];
@@ -361,6 +368,20 @@ async fn happy_path_tags_registers_then_prompts_and_disconnects() {
     assert_eq!(seen[1].path, "/stop");
     assert_eq!(seen[1].body["session_id"], "gse_test");
     assert_eq!(seen[1].body["title"], "Fix the thing");
+    assert_eq!(seen[2].path, "/goose/sessions/gse_test/prompt");
+    assert_eq!(seen[2].auth.as_deref(), Some("Bearer ptok"));
+    assert!(seen[2].origin.is_none(), "must not send Origin header");
+    assert!(
+        seen[2]
+            .content_type
+            .as_deref()
+            .is_some_and(|c| c.starts_with("application/json")),
+        "must send application/json: {:?}",
+        seen[2].content_type
+    );
+    assert_eq!(seen[2].body["prompt"], "do the thing");
+    let cid = seen[2].body["client_id"].as_str().expect("client_id");
+    assert!(!cid.is_empty() && cid.len() <= 128 && !cid.chars().any(char::is_control));
 
     wait_closed(&r).await;
 }
@@ -377,12 +398,7 @@ async fn swarm_not_reported_by_honkd_is_enabled_explicitly() {
         .expect("launch");
     assert_eq!(
         methods(&r),
-        [
-            "initialize",
-            "session/new",
-            "_honk/mcp/enable",
-            "session/prompt"
-        ]
+        ["initialize", "session/new", "_honk/mcp/enable"]
     );
     let reqs = r.honkd.reqs.lock().unwrap().clone();
     assert_eq!(
@@ -436,8 +452,12 @@ async fn tag_failure_still_registers_and_prompts_but_exits_3() {
     let msg = format!("{error:#}");
     assert!(msg.contains("tagging failed"), "{msg}");
     assert!(msg.contains("tags.db is locked"), "{msg}");
-    assert_eq!(r.pigeon.seen().len(), 3, "preflight, register, announce");
-    assert!(methods(&r).contains(&"session/prompt".to_string()));
+    assert_eq!(
+        r.pigeon.seen().len(),
+        4,
+        "preflight, register, announce, prompt"
+    );
+    assert_eq!(r.pigeon.seen()[3].path, "/goose/sessions/gse_test/prompt");
 }
 
 #[tokio::test]
@@ -484,7 +504,7 @@ async fn prompt_refused_is_partial() {
         prompt: PromptReply::Error("busy"),
         ..Script::default()
     };
-    let r = rig(script, Behaviour::default(), "", 0).await;
+    let r = rig(script, Behaviour::older_pigeon(), "", 0).await;
     let err = run(&opts(&r, TagRequest::Off, None, None))
         .await
         .unwrap_err();
@@ -506,7 +526,7 @@ async fn unconfirmed_prompt_is_partial_and_ignores_foreign_echoes() {
             prompt: reply,
             ..Script::default()
         };
-        let r = rig(script, Behaviour::default(), "", 0).await;
+        let r = rig(script, Behaviour::older_pigeon(), "", 0).await;
         let err = run(&opts(&r, TagRequest::Off, None, None))
             .await
             .unwrap_err();
@@ -775,7 +795,7 @@ async fn auto_attach_prompt_refused_spawns_nothing() {
         prompt: PromptReply::Error("busy"),
         ..Script::default()
     };
-    let r = rig(script, Behaviour::default(), "", 0).await;
+    let r = rig(script, Behaviour::older_pigeon(), "", 0).await;
     let temp = tempfile::tempdir().unwrap();
     let record_path = temp.path().join("record.txt");
     let log_path = temp.path().join("attach.log");
@@ -833,7 +853,7 @@ async fn auto_attach_prompt_unknown_still_spawns() {
         prompt: PromptReply::Silent,
         ..Script::default()
     };
-    let r = rig(script, Behaviour::default(), "", 0).await;
+    let r = rig(script, Behaviour::older_pigeon(), "", 0).await;
     let temp = tempfile::tempdir().unwrap();
     let record_path = temp.path().join("record.txt");
     let log_path = temp.path().join("attach.log");
@@ -874,7 +894,6 @@ async fn launch_with_model_sets_config_option_before_prompt() {
             "_goose/unstable/session/rename",
             "_honk/model/list",
             "session/set_config_option",
-            "session/prompt"
         ],
         "set_config_option must be called after rename and before prompt"
     );
@@ -943,7 +962,6 @@ async fn launch_with_effort_sets_config_option_before_prompt() {
             "session/new",
             "_goose/unstable/session/rename",
             "session/set_config_option",
-            "session/prompt"
         ],
         "set_config_option must be called after rename and before prompt"
     );
@@ -977,7 +995,6 @@ async fn launch_with_model_and_effort_orders_effort_after_model() {
             "_honk/model/list",
             "session/set_config_option",
             "session/set_config_option",
-            "session/prompt"
         ],
         "both set_config_option calls must be before prompt, with effort after model"
     );
@@ -1118,7 +1135,6 @@ async fn launch_with_model_skips_check_on_empty_list() {
             "session/new",
             "_honk/model/list",
             "session/set_config_option",
-            "session/prompt"
         ]
     );
 }
@@ -1143,7 +1159,6 @@ async fn launch_with_model_skips_check_on_other_error_with_warning() {
             "session/new",
             "_honk/model/list",
             "session/set_config_option",
-            "session/prompt"
         ]
     );
 }
@@ -1193,7 +1208,7 @@ async fn launch_default_model_hook_resolves_with_tag_and_orders_before_effort() 
     let log_content = std::fs::read_to_string(&log_path).expect("read hook log");
     assert_eq!(log_content.trim(), "--tag myfeaturetag");
 
-    // Verify ordering: initialize, session/new, rename, _honk/model/list, set_config_option (model), set_config_option (effort), prompt
+    // Verify ordering: initialize, session/new, rename, _honk/model/list, set_config_option (model), set_config_option (effort)
     assert_eq!(
         methods(&r),
         [
@@ -1203,7 +1218,6 @@ async fn launch_default_model_hook_resolves_with_tag_and_orders_before_effort() 
             "_honk/model/list",
             "session/set_config_option",
             "session/set_config_option",
-            "session/prompt"
         ]
     );
 
@@ -1254,7 +1268,6 @@ async fn launch_default_model_hook_resolves_when_untagged() {
             "session/new",
             "_honk/model/list",
             "session/set_config_option",
-            "session/prompt"
         ]
     );
 
@@ -1316,7 +1329,7 @@ async fn launch_default_model_hook_non_zero_exit_fails_open() {
         .await
         .expect("launch succeeds on hook non-zero exit");
     assert_eq!(out.prompt, honk::launch::PromptState::Ok);
-    assert_eq!(methods(&r), ["initialize", "session/new", "session/prompt"]);
+    assert_eq!(methods(&r), ["initialize", "session/new"]);
 }
 
 #[tokio::test]
@@ -1329,7 +1342,7 @@ async fn launch_default_model_hook_missing_binary_fails_open() {
         .await
         .expect("launch succeeds on missing hook binary");
     assert_eq!(out.prompt, honk::launch::PromptState::Ok);
-    assert_eq!(methods(&r), ["initialize", "session/new", "session/prompt"]);
+    assert_eq!(methods(&r), ["initialize", "session/new"]);
 }
 
 #[tokio::test]
@@ -1346,7 +1359,7 @@ async fn launch_default_model_hook_timeout_fails_open() {
 
     let out = run(&o).await.expect("launch succeeds on hook timeout");
     assert_eq!(out.prompt, honk::launch::PromptState::Ok);
-    assert_eq!(methods(&r), ["initialize", "session/new", "session/prompt"]);
+    assert_eq!(methods(&r), ["initialize", "session/new"]);
 }
 
 #[tokio::test]
@@ -1358,7 +1371,7 @@ async fn launch_default_model_hook_empty_output_fails_open() {
 
     let out = run(&o).await.expect("launch succeeds on hook empty output");
     assert_eq!(out.prompt, honk::launch::PromptState::Ok);
-    assert_eq!(methods(&r), ["initialize", "session/new", "session/prompt"]);
+    assert_eq!(methods(&r), ["initialize", "session/new"]);
 }
 
 #[tokio::test]
@@ -1389,15 +1402,10 @@ async fn launch_default_model_hook_model_rejected_by_honkd_list_fails_open() {
         .expect("launch succeeds when hook model is rejected");
     assert_eq!(out.prompt, honk::launch::PromptState::Ok);
 
-    // Checked model list, but skipped set_config_option and proceeded to prompt
+    // Checked model list, but skipped set_config_option and proceeded to prompt via pigeon
     assert_eq!(
         methods(&r),
-        [
-            "initialize",
-            "session/new",
-            "_honk/model/list",
-            "session/prompt"
-        ]
+        ["initialize", "session/new", "_honk/model/list"]
     );
 }
 
@@ -1418,7 +1426,7 @@ async fn launch_default_model_hook_set_config_option_error_fails_open() {
         .expect("launch succeeds when setting hook model returns error");
     assert_eq!(out.prompt, honk::launch::PromptState::Ok);
 
-    // Attempted model list and set_config_option, but still continued to prompt
+    // Attempted model list and set_config_option, but still continued to prompt via pigeon
     assert_eq!(
         methods(&r),
         [
@@ -1426,7 +1434,6 @@ async fn launch_default_model_hook_set_config_option_error_fails_open() {
             "session/new",
             "_honk/model/list",
             "session/set_config_option",
-            "session/prompt"
         ]
     );
 }
@@ -1453,7 +1460,7 @@ async fn launch_default_model_hook_set_model_timeout_fails_open() {
         .expect("launch succeeds despite set_model timeout");
     assert_eq!(out.prompt, honk::launch::PromptState::Ok);
 
-    // Attempted model list and set_config_option, timed out, but still continued to prompt
+    // Attempted model list and set_config_option, timed out, but still continued to prompt via pigeon
     assert_eq!(
         methods(&r),
         [
@@ -1461,7 +1468,6 @@ async fn launch_default_model_hook_set_model_timeout_fails_open() {
             "session/new",
             "_honk/model/list",
             "session/set_config_option",
-            "session/prompt"
         ]
     );
 }
@@ -1496,7 +1502,6 @@ async fn launch_with_cross_provider_model_sets_provider_then_model() {
             "_honk/model/list",
             "session/set_config_option", // provider
             "session/set_config_option", // model
-            "session/prompt"
         ],
         "cross-provider set must call provider set then model set"
     );
@@ -1633,4 +1638,210 @@ async fn launch_default_model_hook_provider_failure_warns_and_skips_model() {
         .filter(|q| q.method == "session/set_config_option" && q.params["configId"] == "model")
         .count();
     assert_eq!(model_sets, 0, "model must not be set on the old provider");
+}
+
+#[tokio::test]
+async fn older_pigeon_404_not_found_falls_back_to_direct_honkd_prompt() {
+    let r = rig(Script::default(), Behaviour::older_pigeon(), "", 0).await;
+    let out = run(&opts(&r, TagRequest::Off, None, None))
+        .await
+        .expect("fallback launch should succeed");
+
+    assert_eq!(
+        out.line(),
+        format!("native={SID} gse=gse_test tag=- prompt=ok")
+    );
+    assert_eq!(
+        methods(&r),
+        ["initialize", "session/new", "session/prompt"],
+        "must fall back to direct honkd session/prompt on older pigeon 404"
+    );
+    let seen = r.pigeon.seen();
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[3].path, "/goose/sessions/gse_test/prompt");
+    let reqs = r.honkd.reqs.lock().unwrap().clone();
+    let p = &reqs[2];
+    assert_eq!(p.method, "session/prompt");
+    assert_eq!(
+        p.pigeon_seen_then, 4,
+        "preflight, register, announce, and failed pigeon prompt all precede fallback"
+    );
+    assert_eq!(p.tags_log_then, "");
+}
+
+#[tokio::test]
+async fn pigeon_prompt_404_session_not_found_does_not_fallback() {
+    let pigeon = Behaviour {
+        goose_prompt: (StatusCode::NOT_FOUND, json!({"error": "session_not_found"})),
+        ..Behaviour::default()
+    };
+    let r = rig(Script::default(), pigeon, "", 0).await;
+    let err = run(&opts(&r, TagRequest::Off, None, None))
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.exit_code(), honk::launch::EXIT_PARTIAL);
+    let LaunchError::Partial { launched, error } = err else {
+        panic!("expected partial");
+    };
+    assert_eq!(launched.prompt, honk::launch::PromptState::No);
+    assert!(
+        format!("{error:#}").contains("session_not_found"),
+        "unexpected error: {error:#}"
+    );
+    assert!(
+        !methods(&r).contains(&"session/prompt".to_string()),
+        "must not fall back when pigeon explicitly says session_not_found"
+    );
+}
+
+#[tokio::test]
+async fn pigeon_prompt_502_delivery_failed_is_prompt_no() {
+    let pigeon = Behaviour {
+        goose_prompt: (
+            StatusCode::BAD_GATEWAY,
+            json!({"error": "delivery_failed", "detail": "honkd refused connection"}),
+        ),
+        ..Behaviour::default()
+    };
+    let r = rig(Script::default(), pigeon, "", 0).await;
+    let err = run(&opts(&r, TagRequest::Off, None, None))
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.exit_code(), honk::launch::EXIT_PARTIAL);
+    let LaunchError::Partial { launched, error } = err else {
+        panic!("expected partial");
+    };
+    assert_eq!(launched.prompt, honk::launch::PromptState::No);
+    assert!(
+        format!("{error:#}").contains("delivery_failed"),
+        "unexpected error: {error:#}"
+    );
+}
+
+#[tokio::test]
+async fn pigeon_prompt_502_steer_timeout_is_prompt_unknown() {
+    let pigeon = Behaviour {
+        goose_prompt: (
+            StatusCode::BAD_GATEWAY,
+            json!({"error": "steer-timeout", "detail": "timed out waiting for goose"}),
+        ),
+        ..Behaviour::default()
+    };
+    let r = rig(Script::default(), pigeon, "", 0).await;
+    let err = run(&opts(&r, TagRequest::Off, None, None))
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.exit_code(), honk::launch::EXIT_PROMPT_UNKNOWN);
+    let LaunchError::Partial { launched, error } = err else {
+        panic!("expected partial");
+    };
+    assert_eq!(launched.prompt, honk::launch::PromptState::Unknown);
+    assert!(
+        format!("{error:#}").contains("steer-timeout"),
+        "unexpected error: {error:#}"
+    );
+}
+
+#[tokio::test]
+async fn pigeon_prompt_503_goose_unavailable_falls_back_to_direct_honkd_prompt() {
+    let pigeon = Behaviour {
+        goose_prompt: (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "goose_unavailable"}),
+        ),
+        ..Behaviour::default()
+    };
+    let r = rig(Script::default(), pigeon, "", 0).await;
+    let out = run(&opts(&r, TagRequest::Off, None, None))
+        .await
+        .expect("503 goose_unavailable should fall back to direct honkd prompt");
+
+    assert_eq!(out.prompt, honk::launch::PromptState::Ok);
+    assert_eq!(
+        methods(&r),
+        ["initialize", "session/new", "session/prompt"],
+        "must fall back to direct honkd prompt when pigeon has no goose runner"
+    );
+}
+
+#[tokio::test]
+async fn pigeon_prompt_without_run_id_waits_for_honkd_turn_start() {
+    for turn_start_frame in [
+        json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": SID,
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": "do the thing"}
+                }
+            }
+        }),
+        json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": SID,
+                "update": {
+                    "sessionUpdate": "session_info_update",
+                    "_meta": {"goose": {"activeRunId": "run_async_1"}}
+                }
+            }
+        }),
+    ] {
+        let pigeon = Behaviour {
+            goose_prompt: (
+                StatusCode::ACCEPTED,
+                json!({
+                    "ok": true,
+                    "session_id": "gse_test",
+                    "command_id": "launch:cid",
+                    "mode": "prompt"
+                }),
+            ),
+            ..Behaviour::default()
+        };
+        let r = rig(Script::default(), pigeon, "", 0).await;
+        let push_tx = r.honkd.push_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = push_tx.send(turn_start_frame);
+        });
+        let out = run(&opts(&r, TagRequest::Off, None, None))
+            .await
+            .expect("launch should confirm turn start via honkd frame");
+        assert_eq!(out.prompt, honk::launch::PromptState::Ok);
+    }
+}
+
+#[tokio::test]
+async fn pigeon_prompt_without_run_id_times_out_as_unknown() {
+    let pigeon = Behaviour {
+        goose_prompt: (
+            StatusCode::ACCEPTED,
+            json!({
+                "ok": true,
+                "session_id": "gse_test",
+                "command_id": "launch:cid",
+                "mode": "prompt"
+            }),
+        ),
+        ..Behaviour::default()
+    };
+    let r = rig(Script::default(), pigeon, "", 0).await;
+    let mut o = opts(&r, TagRequest::Off, None, None);
+    o.timeouts.prompt_confirm = Duration::from_millis(120);
+    let err = run(&o).await.unwrap_err();
+
+    assert_eq!(err.exit_code(), honk::launch::EXIT_PROMPT_UNKNOWN);
+    let LaunchError::Partial { launched, error } = err else {
+        panic!("expected partial");
+    };
+    assert_eq!(launched.prompt, honk::launch::PromptState::Unknown);
+    assert!(
+        format!("{error:#}").contains("had not started the turn"),
+        "unexpected error: {error:#}"
+    );
 }

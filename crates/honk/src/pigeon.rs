@@ -164,6 +164,213 @@ fn announcement(reg: &Registration) -> String {
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Result of `POST /goose/sessions/:id/prompt` when pigeon accepts the launch prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptAccepted {
+    pub command_id: Option<String>,
+    pub mode: Option<String>,
+    pub run_id: Option<String>,
+}
+
+/// Outcome of `POST /goose/sessions/:id/prompt` when pigeon did not accept the prompt.
+#[derive(Debug)]
+pub enum PromptViaPigeonError {
+    /// Older pigeon daemon does not implement `POST /goose/sessions/:id/prompt`
+    /// (HTTP 404 without `error == "session_not_found"`). Caller should fall
+    /// back to prompting honkd directly.
+    UnsupportedRoute,
+    /// Pigeon daemon has no goose runner configured (`503 goose_unavailable`).
+    /// Nothing was sent; caller may fall back to prompting honkd directly.
+    GooseUnavailable,
+    /// Pigeon definitely did not start the turn.
+    Refused(anyhow::Error),
+    /// The request was sent and may have started the turn.
+    Ambiguous(anyhow::Error),
+}
+
+/// Result of `POST /goose/sessions/:id/queue/ack`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueAckResult {
+    pub session_id: Option<String>,
+    pub dismissed: Vec<String>,
+    pub not_found: Vec<String>,
+}
+
+fn error_field_str(text: &str) -> Option<String> {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+}
+
+fn error_detail_from_body(text: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        let err = v.get("error").and_then(Value::as_str);
+        let detail = v.get("detail").and_then(Value::as_str);
+        match (err, detail) {
+            (Some(e), Some(d)) if !d.is_empty() => return format!("{e}: {d}"),
+            (Some(e), _) => return e.to_string(),
+            _ => {}
+        }
+    }
+    text.chars().take(200).collect()
+}
+
+fn session_subroute_url(
+    base_url: &str,
+    session_id: &str,
+    suffix: &[&str],
+) -> anyhow::Result<String> {
+    let mut url =
+        url::Url::parse(base_url).with_context(|| format!("invalid pigeon URL {base_url}"))?;
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("pigeon URL {base_url} cannot be a base"))?;
+        segs.pop_if_empty();
+        segs.push("goose");
+        segs.push("sessions");
+        segs.push(session_id);
+        for s in suffix {
+            segs.push(s);
+        }
+    }
+    Ok(url.to_string())
+}
+
+/// `POST /goose/sessions/:id/prompt`: submits a session's launch prompt through
+/// pigeon so pigeon owns the turn and can steer swarm mail / Slack replies into it.
+pub async fn prompt_session(
+    cfg: &PigeonConfig,
+    pigeon_session_id: &str,
+    prompt: &str,
+    client_id: &str,
+    timeout: Duration,
+) -> Result<PromptAccepted, PromptViaPigeonError> {
+    let http = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .context("building HTTP client")
+        .map_err(PromptViaPigeonError::Refused)?;
+
+    let path = format!("/goose/sessions/{pigeon_session_id}/prompt");
+    let url = session_subroute_url(&cfg.url, pigeon_session_id, &["prompt"])
+        .map_err(PromptViaPigeonError::Refused)?;
+    let body = json!({
+        "prompt": prompt,
+        "client_id": client_id,
+    });
+    let mut req = http.post(&url).json(&body);
+    if let Some(t) = &cfg.token {
+        req = req.bearer_auth(t);
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let err = anyhow::Error::new(e)
+                .context(format!("pigeon {path} request failed at {}", cfg.url));
+            // If we never established a TCP connection, nothing was sent.
+            let is_connect = err
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_connect);
+            return if is_connect {
+                Err(PromptViaPigeonError::Refused(err))
+            } else {
+                Err(PromptViaPigeonError::Ambiguous(err))
+            };
+        }
+    };
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+
+    if status.is_success() {
+        let v: Value = serde_json::from_str(&text)
+            .with_context(|| format!("pigeon {path} returned non-JSON"))
+            .map_err(PromptViaPigeonError::Ambiguous)?;
+        if v.get("ok") == Some(&json!(false)) {
+            return Err(PromptViaPigeonError::Refused(anyhow::anyhow!(
+                "pigeon {path} refused: {v}"
+            )));
+        }
+        let non_empty = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        return Ok(PromptAccepted {
+            command_id: non_empty("command_id"),
+            mode: non_empty("mode"),
+            run_id: non_empty("run_id"),
+        });
+    }
+
+    let code = status.as_u16();
+    let err_code = error_field_str(&text);
+    let detail = error_detail_from_body(&text);
+
+    if code == 404 && err_code.as_deref() != Some("session_not_found") {
+        return Err(PromptViaPigeonError::UnsupportedRoute);
+    }
+    if code == 503 && err_code.as_deref() == Some("goose_unavailable") {
+        return Err(PromptViaPigeonError::GooseUnavailable);
+    }
+
+    let err = anyhow::anyhow!("pigeon {path} returned HTTP {code}: {detail}");
+    match code {
+        400 | 401 | 403 | 404 | 409 | 415 | 503 => Err(PromptViaPigeonError::Refused(err)),
+        502 => match err_code.as_deref() {
+            Some("delivery_failed") | Some("delivery_refused") => {
+                Err(PromptViaPigeonError::Refused(err))
+            }
+            _ => Err(PromptViaPigeonError::Ambiguous(err)),
+        },
+        c if (400..500).contains(&c) => Err(PromptViaPigeonError::Refused(err)),
+        _ => Err(PromptViaPigeonError::Ambiguous(err)),
+    }
+}
+
+/// `POST /goose/sessions/:id/queue/ack`: dismisses queued swarm messages in
+/// pigeon so they are not re-delivered after being hand-steered via `honk steer`.
+/// `:id` may be either pigeon's `gse_…` id or goose's native session id.
+pub async fn ack_queued_swarm_messages(
+    cfg: &PigeonConfig,
+    session_id: &str,
+    msg_ids: &[String],
+) -> anyhow::Result<QueueAckResult> {
+    if msg_ids.is_empty() {
+        bail!("msg_ids must not be empty");
+    }
+    if msg_ids.len() > 100 {
+        bail!("at most 100 swarm message ids may be acknowledged at once");
+    }
+    let http = http_client()?;
+    let url = session_subroute_url(&cfg.url, session_id, &["queue", "ack"])?;
+    let path = format!("/goose/sessions/{session_id}/queue/ack");
+    let body = json!({ "msg_ids": msg_ids });
+    let v = post_url(&http, cfg, &url, &path, &body).await?;
+    let str_vec = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok(QueueAckResult {
+        session_id: v
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        dismissed: str_vec("dismissed"),
+        not_found: str_vec("not_found"),
+    })
+}
+
 /// Registers the session with pigeon and posts the announcement that creates
 /// its channel. pigeon reuses its row for the same goose id but overwrites it
 /// wholesale; see [`find_registered`].
@@ -260,6 +467,45 @@ pub async fn find_registered(
     Ok(found)
 }
 
+/// Resolves a pigeon session id (`gse_…`) to its native goose session id via
+/// `GET /sessions`.
+pub async fn resolve_goose_session_id(
+    cfg: &PigeonConfig,
+    pigeon_session_id: &str,
+) -> anyhow::Result<String> {
+    let rows = fetch_sessions(cfg).await.with_context(|| {
+        format!("resolving pigeon session '{pigeon_session_id}' via pigeon /sessions failed")
+    })?;
+    resolve_goose_session_id_in_rows(&rows, pigeon_session_id)
+}
+
+pub fn resolve_goose_session_id_in_rows(
+    rows: &[Value],
+    pigeon_session_id: &str,
+) -> anyhow::Result<String> {
+    let Some(row) = rows
+        .iter()
+        .find(|s| s.get("session_id").and_then(Value::as_str) == Some(pigeon_session_id))
+    else {
+        bail!("unknown pigeon session '{pigeon_session_id}' (not registered with pigeon)");
+    };
+    let kind = row
+        .get("backend_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if kind != "goose-acp" {
+        bail!("pigeon session '{pigeon_session_id}' is not a goose session (backend_kind={kind})");
+    }
+    let Some(native) = row
+        .get("backend_session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        bail!("pigeon session '{pigeon_session_id}' has no backend_session_id");
+    };
+    Ok(native.to_string())
+}
+
 /// Every row of pigeon's `GET /sessions`.
 pub async fn fetch_sessions(cfg: &PigeonConfig) -> anyhow::Result<Vec<Value>> {
     let http = http_client()?;
@@ -330,7 +576,17 @@ async fn post(
     body: &Value,
 ) -> anyhow::Result<Value> {
     let url = format!("{}{}", cfg.url, path);
-    let mut req = http.post(&url).json(body);
+    post_url(http, cfg, &url, path, body).await
+}
+
+async fn post_url(
+    http: &reqwest::Client,
+    cfg: &PigeonConfig,
+    url: &str,
+    path: &str,
+    body: &Value,
+) -> anyhow::Result<Value> {
+    let mut req = http.post(url).json(body);
     if let Some(t) = &cfg.token {
         req = req.bearer_auth(t);
     }
