@@ -722,6 +722,143 @@ impl Transcript {
             .find(|b| b.kind == BlockKind::Assistant)
             .map(|b| b.text.as_str())
     }
+
+    /// Extracts unwrapped `http://` / `https://` URLs from transcript blocks, newest-first
+    /// and deduplicated by exact URL string.
+    pub fn extract_urls(&self) -> Vec<crate::tui::copy_picker::UrlItem> {
+        use crate::tui::copy_picker::UrlItem;
+        use std::collections::HashSet;
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+
+        let push_from_text = |text: &str,
+                              source: &'static str,
+                              seen: &mut HashSet<String>,
+                              out: &mut Vec<UrlItem>| {
+            for line in text.lines().rev() {
+                let found = find_urls(line);
+                for u in found.into_iter().rev() {
+                    let url = u.url.to_string();
+                    if seen.insert(url.clone()) {
+                        out.push(UrlItem {
+                            url,
+                            context: line.trim().to_string(),
+                            source,
+                        });
+                    }
+                }
+            }
+        };
+
+        for b in self.blocks.iter().rev() {
+            match b.kind {
+                BlockKind::Assistant => push_from_text(&b.text, "assistant", &mut seen, &mut out),
+                BlockKind::Tool => {
+                    push_from_text(&b.output_text, "tool", &mut seen, &mut out);
+                    push_from_text(&b.input_text, "tool", &mut seen, &mut out);
+                }
+                BlockKind::User => push_from_text(&b.text, "you", &mut seen, &mut out),
+                BlockKind::Thought | BlockKind::Notice => {}
+            }
+        }
+
+        out
+    }
+
+    /// Extracts fenced code blocks from assistant messages, newest-first (last block in the
+    /// newest reply at index 0). Strips markdown fences and a single trailing newline so
+    /// single-line commands don't auto-execute on paste.
+    ///
+    /// If no fenced code blocks exist in the transcript, falls back to inline backtick spans
+    /// from assistant messages.
+    pub fn extract_code_blocks(&self) -> Vec<crate::tui::copy_picker::CodeItem> {
+        use crate::tui::copy_picker::CodeItem;
+        use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+        use std::collections::HashSet;
+
+        let mut out = Vec::new();
+
+        for b in self.blocks.iter().rev() {
+            if b.kind != BlockKind::Assistant || !b.text.contains("```") && !b.text.contains("~~~")
+            {
+                continue;
+            }
+            let parser = Parser::new_ext(&b.text, Options::empty());
+            let mut in_fenced: Option<(String, String)> = None;
+            let mut block_items: Vec<CodeItem> = Vec::new();
+
+            for ev in parser {
+                match ev {
+                    Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                        let lang = info.split_whitespace().next().unwrap_or("").to_string();
+                        in_fenced = Some((lang, String::new()));
+                    }
+                    Event::Text(t) | Event::Code(t) => {
+                        if let Some((_, ref mut buf)) = in_fenced {
+                            buf.push_str(&t);
+                        }
+                    }
+                    Event::End(TagEnd::CodeBlock) => {
+                        if let Some((lang, raw)) = in_fenced.take() {
+                            let code = raw.strip_suffix('\n').unwrap_or(&raw).to_string();
+                            if !code.trim().is_empty() {
+                                let line_count = code.lines().count().max(1);
+                                let preview = code
+                                    .lines()
+                                    .find(|l| !l.trim().is_empty())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                block_items.push(CodeItem {
+                                    code,
+                                    lang,
+                                    preview,
+                                    line_count,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.extend(block_items.into_iter().rev());
+        }
+
+        if !out.is_empty() {
+            return out;
+        }
+
+        // Fallback when no fenced blocks exist: collect inline backtick spans from assistant replies.
+        let mut seen = HashSet::new();
+        for b in self.blocks.iter().rev() {
+            if b.kind != BlockKind::Assistant || !b.text.contains('`') {
+                continue;
+            }
+            let parser = Parser::new_ext(&b.text, Options::empty());
+            let mut inline_items: Vec<CodeItem> = Vec::new();
+            for ev in parser {
+                if let Event::Code(c) = ev {
+                    let s = c.trim();
+                    if !s.is_empty() {
+                        inline_items.push(CodeItem {
+                            code: s.to_string(),
+                            lang: "inline".to_string(),
+                            preview: s.to_string(),
+                            line_count: 1,
+                        });
+                    }
+                }
+            }
+            for item in inline_items.into_iter().rev() {
+                if seen.insert(item.code.clone()) {
+                    out.push(item);
+                }
+            }
+        }
+
+        out
+    }
 }
 
 fn extract_input_text(val: &Value) -> String {

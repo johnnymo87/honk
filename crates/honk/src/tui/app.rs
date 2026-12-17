@@ -14,7 +14,9 @@ use tokio::sync::mpsc;
 use crate::chat::driver::{ConnectionState, StateSnapshot, UiCommand, UiEvent};
 use crate::chat::types::Notice;
 use crate::tui::activity;
+use crate::tui::clipboard::{self, ClipboardBackend, ClipboardDone, CopyTransport};
 use crate::tui::composer;
+use crate::tui::copy_picker::{CopyPicker, CopyPickerOutcome};
 use crate::tui::hyperlink::{HyperlinkBackend, LinkEntry, LinkOverlay};
 use crate::tui::keys::{Action, configure_key_handler, resolve};
 use crate::tui::model_picker::{ModelPicker, PickerOutcome};
@@ -108,6 +110,7 @@ pub struct App {
     pub history_stash: String,
     pub command_line: Option<String>,
     pub model_picker: Option<ModelPicker>,
+    pub copy_picker: Option<CopyPicker>,
     pub state_snapshot: Option<StateSnapshot>,
     pub pending_prefix: Option<char>,
     pub should_quit: bool,
@@ -149,9 +152,18 @@ pub struct App {
     /// Screen-space OSC 8 hyperlink overlay populated during `draw` and read by
     /// `HyperlinkBackend`.
     pub link_overlay: LinkOverlay,
+    /// Shared queue of yanks produced by `edtui`'s custom clipboard hook.
+    composer_yanks: composer::YankQueue,
+    /// Runtime clipboard & URL-opener backend (`gclpr`/`pbcopy`/OSC 52).
+    pub clipboard_backend: ClipboardBackend,
+    clipboard_tx: mpsc::UnboundedSender<ClipboardDone>,
+    pub clipboard_rx: Option<mpsc::UnboundedReceiver<ClipboardDone>>,
     /// Captures OSC 52 output in unit tests instead of leaking escape codes to stdout.
     #[cfg(test)]
     pub(crate) osc52_buf: Vec<u8>,
+    /// Captures URLs passed to `open_url` in unit tests.
+    #[cfg(test)]
+    pub(crate) opened_urls: Vec<String>,
 }
 
 /// Parsed target of a `/quote` or `:quote` command before resolving `more` against
@@ -247,9 +259,17 @@ impl App {
         configure_key_handler(&mut key_handler);
         let event_handler = edtui::EditorEventHandler::new(key_handler);
         let (trim_tx, trim_rx) = mpsc::unbounded_channel();
+        let (clipboard_tx, clipboard_rx) = mpsc::unbounded_channel();
 
+        let composer_yanks: composer::YankQueue = Default::default();
         let mut composer = edtui::EditorState::default();
         composer.mode = EditorMode::Insert;
+        composer.set_clipboard(composer::ComposerClipboard::new(composer_yanks.clone()));
+
+        #[cfg(not(test))]
+        let clipboard_backend = ClipboardBackend::detect();
+        #[cfg(test)]
+        let clipboard_backend = ClipboardBackend::osc52_only();
 
         Self {
             session_id: session_id.into(),
@@ -264,6 +284,7 @@ impl App {
             history_stash: String::new(),
             command_line: None,
             model_picker: None,
+            copy_picker: None,
             state_snapshot: None,
             pending_prefix: None,
             should_quit: false,
@@ -288,8 +309,14 @@ impl App {
             last_quote_in_progress: false,
             last_quote_missing_id: false,
             link_overlay: LinkOverlay::new(),
+            composer_yanks,
+            clipboard_backend,
+            clipboard_tx,
+            clipboard_rx: Some(clipboard_rx),
             #[cfg(test)]
             osc52_buf: Vec::new(),
+            #[cfg(test)]
+            opened_urls: Vec::new(),
         }
     }
 
@@ -384,6 +411,27 @@ impl App {
             && key_event.modifiers.contains(KeyModifiers::CONTROL)
         {
             self.cancel_trim();
+            return;
+        }
+
+        // If copy picker is active
+        if let Some(mut picker) = self.copy_picker.take() {
+            match picker.handle_key(key_event) {
+                CopyPickerOutcome::Stay => {
+                    self.copy_picker = Some(picker);
+                }
+                CopyPickerOutcome::Close => {
+                    self.pending_prefix = None;
+                }
+                CopyPickerOutcome::Copy { text, label } => {
+                    self.pending_prefix = None;
+                    self.copy_to_clipboard(&text, &label, false);
+                }
+                CopyPickerOutcome::OpenUrl(url) => {
+                    self.pending_prefix = None;
+                    self.open_url(&url);
+                }
+            }
             return;
         }
 
@@ -494,6 +542,18 @@ impl App {
             Action::CopySessionId => {
                 self.copy_session_id_to_terminal();
             }
+            Action::CopyLastUrl => {
+                self.copy_last_url();
+            }
+            Action::OpenUrlPicker => {
+                self.open_url_picker();
+            }
+            Action::CopyLastCode => {
+                self.copy_last_code();
+            }
+            Action::OpenCodePicker => {
+                self.open_code_picker();
+            }
             Action::OpenCommand => {
                 self.command_line = Some(String::new());
             }
@@ -589,13 +649,32 @@ impl App {
                     self.set_composer_text("");
                     self.reset_event_handler();
                     self.reset_history_recall();
-                    let mut stdout = std::io::stdout();
-                    self.yank_last_assistant(&mut stdout);
+                    self.yank_last_assistant_to_clipboard();
                 } else if local_command(trimmed, "/id").is_some() {
                     self.set_composer_text("");
                     self.reset_event_handler();
                     self.reset_history_recall();
                     self.copy_session_id_to_terminal();
+                } else if local_command(trimmed, "/url").is_some() {
+                    self.set_composer_text("");
+                    self.reset_event_handler();
+                    self.reset_history_recall();
+                    self.copy_last_url();
+                } else if local_command(trimmed, "/urls").is_some() {
+                    self.set_composer_text("");
+                    self.reset_event_handler();
+                    self.reset_history_recall();
+                    self.open_url_picker();
+                } else if local_command(trimmed, "/code").is_some() {
+                    self.set_composer_text("");
+                    self.reset_event_handler();
+                    self.reset_history_recall();
+                    self.copy_last_code();
+                } else if local_command(trimmed, "/codes").is_some() {
+                    self.set_composer_text("");
+                    self.reset_event_handler();
+                    self.reset_history_recall();
+                    self.open_code_picker();
                 } else if !trimmed.is_empty() {
                     let restored_notes = if !trimmed.starts_with('/') || trimmed.starts_with("//") {
                         // You answered; a quote of what came before would arrive stale.
@@ -674,6 +753,7 @@ impl App {
             Action::Edtui(key) => {
                 self.event_handler.on_key_event(key, &mut self.composer);
                 composer::clamp_cursor(&mut self.composer);
+                self.drain_composer_yanks();
                 if !composer_empty && self.is_composer_empty() {
                     self.composer_maximized = false;
                 }
@@ -693,11 +773,22 @@ impl App {
                 let _ = self.cmd_tx.send(UiCommand::Eof);
             }
             "yank" => {
-                let mut stdout = std::io::stdout();
-                self.yank_last_assistant(&mut stdout);
+                self.yank_last_assistant_to_clipboard();
             }
             "id" => {
                 self.copy_session_id_to_terminal();
+            }
+            "url" => {
+                self.copy_last_url();
+            }
+            "urls" => {
+                self.open_url_picker();
+            }
+            "code" => {
+                self.copy_last_code();
+            }
+            "codes" => {
+                self.open_code_picker();
             }
             "dump" => {
                 self.pending_dump = true;
@@ -1119,15 +1210,94 @@ impl App {
     }
 
     fn write_osc52<W: Write>(writer: &mut W, text: &str) -> Result<(), usize> {
-        use base64::Engine;
-        let encoded = base64::prelude::BASE64_STANDARD.encode(text.as_bytes());
-        if encoded.len() > 100 * 1024 {
-            return Err(encoded.len());
+        clipboard::write_osc52(writer, text)
+    }
+
+    fn emit_osc52(&mut self, text: &str) -> Result<(), usize> {
+        #[cfg(not(test))]
+        {
+            let mut stdout = std::io::stdout();
+            Self::write_osc52(&mut stdout, text)
         }
-        let osc = format!("\x1b]52;c;{encoded}\x07");
-        let _ = writer.write_all(osc.as_bytes());
-        let _ = writer.flush();
-        Ok(())
+        #[cfg(test)]
+        {
+            let mut buf = Vec::new();
+            let res = Self::write_osc52(&mut buf, text);
+            self.osc52_buf = buf;
+            res
+        }
+    }
+
+    /// Unified non-blocking clipboard sink: spawns `gclpr copy` / `pbcopy` when available
+    /// (falling back to OSC 52 on the main loop if the external command fails), or emits
+    /// OSC 52 directly when no external command is configured.
+    fn copy_to_clipboard(&mut self, text: &str, label: &str, silent_on_ok: bool) {
+        match self.clipboard_backend.copy {
+            CopyTransport::Pbcopy | CopyTransport::Gclpr => {
+                clipboard::spawn_external_copy(
+                    self.clipboard_backend.copy,
+                    text.to_string(),
+                    label.to_string(),
+                    silent_on_ok,
+                    self.clipboard_tx.clone(),
+                );
+                if !silent_on_ok {
+                    self.transcript
+                        .apply_notice(Notice::info(format!("copied {label}")));
+                }
+            }
+            CopyTransport::Osc52Only => match self.emit_osc52(text) {
+                Ok(()) => {
+                    if !silent_on_ok {
+                        self.transcript
+                            .apply_notice(Notice::info(format!("copied {label}")));
+                    }
+                }
+                Err(len) => {
+                    self.transcript.apply_notice(Notice::warning(format!(
+                        "{label} too large to yank via OSC 52 ({} KB > 100 KB limit)",
+                        len / 1024
+                    )));
+                }
+            },
+        }
+    }
+
+    /// Handles completion messages from background clipboard / URL-open threads on the main
+    /// TUI thread so OSC 52 writes never interleave with Ratatui rendering.
+    pub fn on_clipboard_done(&mut self, done: ClipboardDone) {
+        match done {
+            ClipboardDone::FallbackOsc52 {
+                text,
+                silent_on_ok: _,
+                label,
+            } => {
+                if let Err(len) = self.emit_osc52(&text) {
+                    self.transcript.apply_notice(Notice::warning(format!(
+                        "{label} too large to yank via OSC 52 ({} KB > 100 KB limit)",
+                        len / 1024
+                    )));
+                }
+            }
+            ClipboardDone::Notice(notice) => {
+                self.transcript.apply_notice(notice);
+            }
+        }
+    }
+
+    fn drain_composer_yanks(&mut self) {
+        let last = {
+            let mut q = self.composer_yanks.borrow_mut();
+            let item = q.pop();
+            q.clear();
+            item
+        };
+        if let Some(raw) = last {
+            let normalized = clipboard::normalize_edtui_yank(&raw);
+            if !normalized.is_empty() {
+                self.copy_to_clipboard(normalized, "selection", true);
+            }
+        }
     }
 
     pub fn yank_last_assistant<W: Write>(&mut self, writer: &mut W) {
@@ -1141,18 +1311,23 @@ impl App {
         }
     }
 
+    fn yank_last_assistant_to_clipboard(&mut self) {
+        let Some(text) = self.transcript.last_assistant_text().map(str::to_string) else {
+            self.transcript
+                .apply_notice(Notice::warning("no assistant message to yank"));
+            return;
+        };
+        self.copy_to_clipboard(&text, "assistant message", false);
+    }
+
     fn copy_session_id_to_terminal(&mut self) {
-        #[cfg(not(test))]
-        {
-            let mut stdout = std::io::stdout();
-            self.copy_session_id(&mut stdout);
+        if self.session_id.is_empty() {
+            self.transcript
+                .apply_notice(Notice::warning("no session id yet"));
+            return;
         }
-        #[cfg(test)]
-        {
-            let mut buf = Vec::new();
-            self.copy_session_id(&mut buf);
-            self.osc52_buf = buf;
-        }
+        let sid = self.session_id.clone();
+        self.copy_to_clipboard(&sid, &sid, false);
     }
 
     pub fn copy_session_id<W: Write>(&mut self, writer: &mut W) {
@@ -1170,6 +1345,89 @@ impl App {
         }
         self.transcript
             .apply_notice(Notice::info(format!("copied {}", self.session_id)));
+    }
+
+    fn copy_last_url(&mut self) {
+        let urls = self.transcript.extract_urls();
+        let Some(first) = urls.first() else {
+            self.transcript
+                .apply_notice(Notice::warning("no URLs found in transcript"));
+            return;
+        };
+        let label = clipboard::truncate_preview(&first.url, 60);
+        self.copy_to_clipboard(&first.url, &label, false);
+    }
+
+    fn open_url_picker(&mut self) {
+        let urls = self.transcript.extract_urls();
+        if urls.is_empty() {
+            self.transcript
+                .apply_notice(Notice::warning("no URLs found in transcript"));
+            return;
+        }
+        self.copy_picker = Some(CopyPicker::urls(urls));
+    }
+
+    fn copy_last_code(&mut self) {
+        let codes = self.transcript.extract_code_blocks();
+        let Some(first) = codes.first() else {
+            self.transcript
+                .apply_notice(Notice::warning("no code blocks found in transcript"));
+            return;
+        };
+        let lang_tag = if first.lang.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", first.lang)
+        };
+        let lines_tag = if first.line_count == 1 {
+            "1 line".to_string()
+        } else {
+            format!("{} lines", first.line_count)
+        };
+        let label = format!(
+            "code block ({lines_tag}{lang_tag}): {}",
+            clipboard::truncate_preview(&first.preview, 40)
+        );
+        self.copy_to_clipboard(&first.code, &label, false);
+    }
+
+    fn open_code_picker(&mut self) {
+        let codes = self.transcript.extract_code_blocks();
+        if codes.is_empty() {
+            self.transcript
+                .apply_notice(Notice::warning("no code blocks found in transcript"));
+            return;
+        }
+        self.copy_picker = Some(CopyPicker::codes(codes));
+    }
+
+    fn open_url(&mut self, url: &str) {
+        if !clipboard::is_safe_http_url(url) {
+            self.transcript
+                .apply_notice(Notice::warning("refused to open non-http(s) URL"));
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.opened_urls.push(url.to_string());
+            self.transcript.apply_notice(Notice::info(format!(
+                "opening {}",
+                clipboard::truncate_preview(url, 60)
+            )));
+        }
+        #[cfg(not(test))]
+        {
+            clipboard::spawn_open_url(
+                self.clipboard_backend.open,
+                url.to_string(),
+                self.clipboard_tx.clone(),
+            );
+            self.transcript.apply_notice(Notice::info(format!(
+                "opening {}",
+                clipboard::truncate_preview(url, 60)
+            )));
+        }
     }
 
     pub fn suspend_terminal(&self) -> anyhow::Result<()> {
@@ -1230,6 +1488,9 @@ impl App {
 
     pub fn handle_paste(&mut self, text: String) {
         composer::paste(&mut self.composer, &self.event_handler, &text);
+        // `edtui`'s Normal-mode `on_paste_event` writes pasted text into `state.clip`;
+        // discard it so incoming bracketed paste is never bounced back to the clipboard.
+        self.composer_yanks.borrow_mut().clear();
     }
 
     pub fn handle_ui_event(&mut self, mut event: UiEvent) {
@@ -1467,7 +1728,18 @@ impl App {
             return;
         }
 
-        // 5. Model picker popup if active
+        // 5. Copy picker popup if active
+        if let Some(ref mut picker) = self.copy_picker {
+            // Clear transcript links while the modal overlay covers the screen.
+            self.link_overlay.with_mut(|fl| fl.clear_all());
+            picker.render(area, frame.buffer_mut());
+            if let Some((cx, cy)) = picker.cursor_position(area) {
+                frame.set_cursor_position(Position::new(cx, cy));
+                return;
+            }
+        }
+
+        // 6. Model picker popup if active
         if let Some(ref mut picker) = self.model_picker {
             // Clear transcript links while the modal overlay covers the screen.
             self.link_overlay.with_mut(|fl| fl.clear_all());
@@ -1576,6 +1848,10 @@ pub async fn run_app(
         .trim_rx
         .take()
         .expect("run_app takes the trim receiver once");
+    let mut clipboard_rx = app
+        .clipboard_rx
+        .take()
+        .expect("run_app takes the clipboard receiver once");
 
     loop {
         if app.should_quit {
@@ -1628,6 +1904,10 @@ pub async fn run_app(
             }
             Some(done) = trim_rx.recv() => {
                 app.on_trim_done(done);
+                dirty = true;
+            }
+            Some(done) = clipboard_rx.recv() => {
+                app.on_clipboard_done(done);
                 dirty = true;
             }
             maybe_ui_event = ui_rx.recv() => {
@@ -4878,5 +5158,210 @@ mod tests {
             "error notice should render prompt once, not twice:\n{transcript_pane}"
         );
         assert_eq!(app.get_composer_text(), "unique_error_prompt_xyz");
+    }
+
+    fn decode_osc52(buf: &[u8]) -> String {
+        use base64::Engine;
+        let s = std::str::from_utf8(buf).expect("valid utf8 osc52");
+        let b64 = s
+            .strip_prefix("\x1b]52;c;")
+            .and_then(|rest| rest.strip_suffix('\x07'))
+            .expect("valid osc52 envelope");
+        String::from_utf8(base64::prelude::BASE64_STANDARD.decode(b64).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_composer_yank_mirrors_to_system_clipboard_and_preserves_internal_paste() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_clip", cmd_tx);
+        app.set_composer_text("first line\nsecond line");
+        app.composer.mode = EditorMode::Normal;
+        app.composer.cursor = edtui::Index2::new(0, 0);
+
+        // `yy` yanks line 0: system clipboard gets "first line" (no leading `\n`),
+        // no notice is spammed into transcript, and in-composer `p` still pastes linewise.
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(decode_osc52(&app.osc52_buf), "first line");
+        assert!(app.transcript.blocks.is_empty());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(
+            app.get_composer_text(),
+            "first line\nfirst line\nsecond line"
+        );
+
+        // Bracketed paste in Normal mode must NOT bounce back to the system clipboard.
+        app.osc52_buf.clear();
+        app.handle_paste("pasted text".to_string());
+        assert!(app.osc52_buf.is_empty());
+    }
+
+    #[test]
+    fn test_extract_urls_and_zu_z_upper_u_copy_and_open() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_url", cmd_tx);
+
+        // Empty transcript warns.
+        app.composer.mode = EditorMode::Normal;
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(last_notice(&app), "no URLs found in transcript");
+        assert!(app.osc52_buf.is_empty());
+
+        // Populate assistant + tool blocks with URLs including a long OAuth URL and a duplicate.
+        let long_oauth = "https://accounts.google.com/o/oauth2/auth?client_id=123456&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcb&scope=https://www.googleapis.com/auth/gmail.readonly";
+        app.handle_ui_event(UiEvent::Transcript(serde_json::json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "m_url_1",
+                    "content": {
+                        "type": "text",
+                        "text": format!("See [PR](https://github.com/johnnymo87/honk/pull/86) and login:\n{long_oauth}")
+                    }
+                }
+            }
+        })));
+        app.handle_ui_event(UiEvent::Transcript(serde_json::json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc1",
+                    "title": "ba exec",
+                    "status": "completed",
+                    "content": [{
+                        "type": "content",
+                        "content": { "type": "text", "text": "Open https://sso.example.com/device?code=ABCD" }
+                    }]
+                }
+            }
+        })));
+
+        // `zu` copies the most recent URL (from tool output).
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(
+            decode_osc52(&app.osc52_buf),
+            "https://sso.example.com/device?code=ABCD"
+        );
+        assert!(last_notice(&app).starts_with("copied https://sso.example.com/device?code=ABCD"));
+
+        // `zU` opens the URL picker, `j` selects the long OAuth URL, `o` opens it.
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT));
+        assert!(app.copy_picker.is_some());
+        let _ = render_rows(&mut app, 80, 24);
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert!(app.copy_picker.is_none());
+        assert_eq!(app.opened_urls, vec![long_oauth.to_string()]);
+        assert!(last_notice(&app).starts_with("opening https://accounts.google.com/"));
+
+        // `:urls` + `j` + `j` + `Enter` copies the PR URL.
+        app.osc52_buf.clear();
+        app.execute_app_command(":urls");
+        assert!(app.copy_picker.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.copy_picker.is_none());
+        assert_eq!(
+            decode_osc52(&app.osc52_buf),
+            "https://github.com/johnnymo87/honk/pull/86"
+        );
+
+        // `/url` stays local and clears composer.
+        app.osc52_buf.clear();
+        app.composer.mode = EditorMode::Insert;
+        type_str(&mut app, "/url");
+        submit(&mut app);
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(app.is_composer_empty());
+        assert_eq!(
+            decode_osc52(&app.osc52_buf),
+            "https://sso.example.com/device?code=ABCD"
+        );
+    }
+
+    #[test]
+    fn test_extract_code_blocks_and_zc_z_upper_c() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_code", cmd_tx);
+
+        // Inline fallback when no fenced blocks exist.
+        app.handle_ui_event(UiEvent::Transcript(serde_json::json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "m_code_1",
+                    "content": { "type": "text", "text": "Run `git status -sb` to verify." }
+                }
+            }
+        })));
+        app.composer.mode = EditorMode::Normal;
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(decode_osc52(&app.osc52_buf), "git status -sb");
+
+        // Once fenced blocks appear, `zc` copies the last fenced block with trailing `\n` stripped.
+        app.handle_ui_event(UiEvent::Transcript(serde_json::json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "m_code_2",
+                    "content": {
+                        "type": "text",
+                        "text": "\n\n```bash\necho one\n```\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n"
+                    }
+                }
+            }
+        })));
+        app.osc52_buf.clear();
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(
+            decode_osc52(&app.osc52_buf),
+            "fn main() {\n    println!(\"hi\");\n}"
+        );
+        assert!(last_notice(&app).contains("copied code block (3 lines rust)"));
+
+        // `zC` opens code picker, `j` moves to `echo one`, `Enter` copies it.
+        app.osc52_buf.clear();
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT));
+        assert!(app.copy_picker.is_some());
+        let _ = render_rows(&mut app, 80, 24);
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.copy_picker.is_none());
+        assert_eq!(decode_osc52(&app.osc52_buf), "echo one");
+
+        // `/code` stays local.
+        app.osc52_buf.clear();
+        app.composer.mode = EditorMode::Insert;
+        type_str(&mut app, "/code");
+        submit(&mut app);
+        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(
+            decode_osc52(&app.osc52_buf),
+            "fn main() {\n    println!(\"hi\");\n}"
+        );
+    }
+
+    #[test]
+    fn test_on_clipboard_done_osc52_fallback() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_fb", cmd_tx);
+        app.on_clipboard_done(clipboard::ClipboardDone::FallbackOsc52 {
+            text: "fallback text".into(),
+            silent_on_ok: false,
+            label: "selection".into(),
+        });
+        assert_eq!(decode_osc52(&app.osc52_buf), "fallback text");
     }
 }
