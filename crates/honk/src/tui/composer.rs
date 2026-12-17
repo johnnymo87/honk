@@ -9,11 +9,48 @@
 //! needs to scroll), then the window of visual rows that contains the cursor is copied
 //! into the frame. The composer grows with the number of visual rows up to a cap.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use edtui::clipboard::ClipboardTrait;
 use edtui::{EditorMode, EditorState, EditorTheme, EditorView};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthChar;
+
+/// Shared queue of raw yanks produced by `edtui` (drained by `App` after each key event).
+pub type YankQueue = Rc<RefCell<Vec<String>>>;
+
+/// Custom `edtui` clipboard that keeps an internal buffer for in-composer `p`/`P` (never
+/// blocking on a remote paste RPC) while forwarding every yank/delete to `yanks` so `App`
+/// can mirror it to the system clipboard.
+pub struct ComposerClipboard {
+    local: String,
+    yanks: YankQueue,
+}
+
+impl ComposerClipboard {
+    pub fn new(yanks: YankQueue) -> Self {
+        Self {
+            local: String::new(),
+            yanks,
+        }
+    }
+}
+
+impl ClipboardTrait for ComposerClipboard {
+    fn set_text(&mut self, text: String) {
+        self.local = text.clone();
+        if !text.is_empty() {
+            self.yanks.borrow_mut().push(text);
+        }
+    }
+
+    fn get_text(&mut self) -> String {
+        self.local.clone()
+    }
+}
 
 /// Columns a tab occupies; passed to edtui so its wrapping matches [`visual_rows`].
 pub const TAB_WIDTH: usize = 2;

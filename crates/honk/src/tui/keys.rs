@@ -17,6 +17,10 @@ pub enum Action {
     ToggleJson,
     ToggleMaximize,
     CopySessionId,
+    CopyLastUrl,
+    OpenUrlPicker,
+    CopyLastCode,
+    OpenCodePicker,
     OpenCommand,
     OpenModelPicker,
     CycleModelNext,
@@ -81,6 +85,17 @@ pub fn resolve(
                             KeyCode::Char('j') => return Action::ToggleJson,
                             KeyCode::Char('m') => return Action::ToggleMaximize,
                             KeyCode::Char('i') => return Action::CopySessionId,
+                            KeyCode::Char('u') => return Action::CopyLastUrl,
+                            KeyCode::Char('c') => return Action::CopyLastCode,
+                            KeyCode::Char('U') => return Action::OpenUrlPicker,
+                            KeyCode::Char('C') => return Action::OpenCodePicker,
+                            _ => return Action::Edtui(key_event),
+                        }
+                    }
+                    if key_event.modifiers == KeyModifiers::SHIFT {
+                        match key_event.code {
+                            KeyCode::Char('U') => return Action::OpenUrlPicker,
+                            KeyCode::Char('C') => return Action::OpenCodePicker,
                             _ => return Action::Edtui(key_event),
                         }
                     }
