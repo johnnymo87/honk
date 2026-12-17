@@ -766,27 +766,34 @@ impl Transcript {
         out
     }
 
-    /// Extracts fenced code blocks from assistant messages, newest-first (last block in the
-    /// newest reply at index 0). Strips markdown fences and a single trailing newline so
-    /// single-line commands don't auto-execute on paste.
+    /// Extracts code snippets from assistant messages, newest-first (last snippet in the
+    /// newest reply at index 0).
     ///
-    /// If no fenced code blocks exist in the transcript, falls back to inline backtick spans
-    /// from assistant messages.
+    /// For each assistant reply, prefers fenced code blocks (stripping markdown fences and a
+    /// single trailing newline so single-line commands don't auto-execute on paste). If a
+    /// reply has no fenced blocks, falls back to its inline backtick spans so a latest reply
+    /// like ``Run `bd close ...` `` is still picked up by `zc` and shown in `zC`.
     pub fn extract_code_blocks(&self) -> Vec<crate::tui::copy_picker::CodeItem> {
         use crate::tui::copy_picker::CodeItem;
         use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
         use std::collections::HashSet;
 
         let mut out = Vec::new();
+        let mut seen_inline = HashSet::new();
 
         for b in self.blocks.iter().rev() {
-            if b.kind != BlockKind::Assistant || !b.text.contains("```") && !b.text.contains("~~~")
-            {
+            if b.kind != BlockKind::Assistant {
                 continue;
             }
+            let has_fence = b.text.contains("```") || b.text.contains("~~~");
+            if !has_fence && !b.text.contains('`') {
+                continue;
+            }
+
             let parser = Parser::new_ext(&b.text, Options::empty());
             let mut in_fenced: Option<(String, String)> = None;
-            let mut block_items: Vec<CodeItem> = Vec::new();
+            let mut fenced_items: Vec<CodeItem> = Vec::new();
+            let mut inline_items: Vec<CodeItem> = Vec::new();
 
             for ev in parser {
                 match ev {
@@ -794,9 +801,24 @@ impl Transcript {
                         let lang = info.split_whitespace().next().unwrap_or("").to_string();
                         in_fenced = Some((lang, String::new()));
                     }
-                    Event::Text(t) | Event::Code(t) => {
+                    Event::Text(t) => {
                         if let Some((_, ref mut buf)) = in_fenced {
                             buf.push_str(&t);
+                        }
+                    }
+                    Event::Code(c) => {
+                        if let Some((_, ref mut buf)) = in_fenced {
+                            buf.push_str(&c);
+                        } else {
+                            let s = c.trim();
+                            if !s.is_empty() {
+                                inline_items.push(CodeItem {
+                                    code: s.to_string(),
+                                    lang: "inline".to_string(),
+                                    preview: s.to_string(),
+                                    line_count: 1,
+                                });
+                            }
                         }
                     }
                     Event::End(TagEnd::CodeBlock) => {
@@ -810,7 +832,7 @@ impl Transcript {
                                     .unwrap_or("")
                                     .trim()
                                     .to_string();
-                                block_items.push(CodeItem {
+                                fenced_items.push(CodeItem {
                                     code,
                                     lang,
                                     preview,
@@ -822,37 +844,14 @@ impl Transcript {
                     _ => {}
                 }
             }
-            out.extend(block_items.into_iter().rev());
-        }
 
-        if !out.is_empty() {
-            return out;
-        }
-
-        // Fallback when no fenced blocks exist: collect inline backtick spans from assistant replies.
-        let mut seen = HashSet::new();
-        for b in self.blocks.iter().rev() {
-            if b.kind != BlockKind::Assistant || !b.text.contains('`') {
-                continue;
-            }
-            let parser = Parser::new_ext(&b.text, Options::empty());
-            let mut inline_items: Vec<CodeItem> = Vec::new();
-            for ev in parser {
-                if let Event::Code(c) = ev {
-                    let s = c.trim();
-                    if !s.is_empty() {
-                        inline_items.push(CodeItem {
-                            code: s.to_string(),
-                            lang: "inline".to_string(),
-                            preview: s.to_string(),
-                            line_count: 1,
-                        });
+            if !fenced_items.is_empty() {
+                out.extend(fenced_items.into_iter().rev());
+            } else {
+                for item in inline_items.into_iter().rev() {
+                    if seen_inline.insert(item.code.clone()) {
+                        out.push(item);
                     }
-                }
-            }
-            for item in inline_items.into_iter().rev() {
-                if seen.insert(item.code.clone()) {
-                    out.push(item);
                 }
             }
         }

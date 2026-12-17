@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Widget};
+use unicode_width::UnicodeWidthStr;
 
 use crate::tui::clipboard::truncate_preview;
 use crate::tui::model_picker::is_subsequence;
@@ -46,6 +47,7 @@ pub enum CopyPickerOutcome {
 
 pub struct CopyPicker {
     pub kind: CopyPickerKind,
+    pub can_open: bool,
     pub query: String,
     pub filtering: bool,
     /// Indices into the underlying `Vec<UrlItem>` or `Vec<CodeItem>`.
@@ -55,9 +57,10 @@ pub struct CopyPicker {
 }
 
 impl CopyPicker {
-    pub fn urls(items: Vec<UrlItem>) -> Self {
+    pub fn urls(items: Vec<UrlItem>, can_open: bool) -> Self {
         let mut p = Self {
             kind: CopyPickerKind::Urls(items),
+            can_open,
             query: String::new(),
             filtering: false,
             filtered: Vec::new(),
@@ -71,6 +74,7 @@ impl CopyPicker {
     pub fn codes(items: Vec<CodeItem>) -> Self {
         let mut p = Self {
             kind: CopyPickerKind::Codes(items),
+            can_open: false,
             query: String::new(),
             filtering: false,
             filtered: Vec::new(),
@@ -277,7 +281,7 @@ impl CopyPicker {
         if popup.width < 6 || popup.height < 6 {
             return None;
         }
-        let x = (popup.x + 1 + 2 + self.query.len() as u16).min(popup.right().saturating_sub(2));
+        let x = (popup.x + 1 + 2 + self.query.width() as u16).min(popup.right().saturating_sub(2));
         let y = popup.y + 1;
         Some((x, y))
     }
@@ -290,14 +294,16 @@ impl CopyPicker {
 
         Clear.render(popup, buf);
 
-        let title = if self.is_urls() {
+        let title = if self.is_urls() && self.can_open {
             " Copy / Open URL "
+        } else if self.is_urls() {
+            " Copy URL "
         } else {
             " Copy Code Block "
         };
         let footer = if self.filtering {
             " Enter: copy · ↑/↓: move · Esc: stop filter "
-        } else if self.is_urls() {
+        } else if self.is_urls() && self.can_open {
             " Enter: copy · o: open · j/k: move · /: filter · q/Esc: close "
         } else {
             " Enter: copy · j/k: move · /: filter · q/Esc: close "
@@ -504,7 +510,7 @@ mod tests {
 
     #[test]
     fn url_picker_nav_copy_open_and_filter() {
-        let mut picker = CopyPicker::urls(sample_urls());
+        let mut picker = CopyPicker::urls(sample_urls(), true);
         assert_eq!(picker.selected, Some(0));
 
         // `o` opens first URL directly in normal mode.

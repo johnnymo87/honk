@@ -14,7 +14,9 @@ use tokio::sync::mpsc;
 use crate::chat::driver::{ConnectionState, StateSnapshot, UiCommand, UiEvent};
 use crate::chat::types::Notice;
 use crate::tui::activity;
-use crate::tui::clipboard::{self, ClipboardBackend, ClipboardDone, CopyTransport};
+use crate::tui::clipboard::{
+    self, ClipboardBackend, ClipboardDone, CopyTransport, CopyWorker, OpenTransport,
+};
 use crate::tui::composer;
 use crate::tui::copy_picker::{CopyPicker, CopyPickerOutcome};
 use crate::tui::hyperlink::{HyperlinkBackend, LinkEntry, LinkOverlay};
@@ -156,6 +158,8 @@ pub struct App {
     composer_yanks: composer::YankQueue,
     /// Runtime clipboard & URL-opener backend (`gclpr`/`pbcopy`/OSC 52).
     pub clipboard_backend: ClipboardBackend,
+    clipboard_worker: Option<CopyWorker>,
+    clipboard_seq: u64,
     clipboard_tx: mpsc::UnboundedSender<ClipboardDone>,
     pub clipboard_rx: Option<mpsc::UnboundedReceiver<ClipboardDone>>,
     /// Captures OSC 52 output in unit tests instead of leaking escape codes to stdout.
@@ -311,6 +315,8 @@ impl App {
             link_overlay: LinkOverlay::new(),
             composer_yanks,
             clipboard_backend,
+            clipboard_worker: None,
+            clipboard_seq: 0,
             clipboard_tx,
             clipboard_rx: Some(clipboard_rx),
             #[cfg(test)]
@@ -405,6 +411,7 @@ impl App {
         //   so Ctrl-C cancels the trim without wiping the open quote and typed answers.
         if let Some(t) = &self.trim
             && self.model_picker.is_none()
+            && self.copy_picker.is_none()
             && self.command_line.is_none()
             && (self.is_composer_empty() || (t.append && self.composer.mode != EditorMode::Insert))
             && key_event.code == KeyCode::Char('c')
@@ -751,9 +758,17 @@ impl App {
                 let _ = self.cmd_tx.send(UiCommand::Eof);
             }
             Action::Edtui(key) => {
+                let prev_mode = self.composer.mode;
                 self.event_handler.on_key_event(key, &mut self.composer);
                 composer::clamp_cursor(&mut self.composer);
-                self.drain_composer_yanks();
+                if prev_mode == EditorMode::Insert {
+                    // Insert-mode editing keys (Ctrl-W, Ctrl-U, Ctrl-K) write to edtui's
+                    // internal register, which is not Vim behavior and must not clobber
+                    // the user's system clipboard while typing.
+                    self.composer_yanks.borrow_mut().clear();
+                } else {
+                    self.drain_composer_yanks();
+                }
                 if !composer_empty && self.is_composer_empty() {
                     self.composer_maximized = false;
                 }
@@ -1228,13 +1243,18 @@ impl App {
         }
     }
 
-    /// Unified non-blocking clipboard sink: spawns `gclpr copy` / `pbcopy` when available
-    /// (falling back to OSC 52 on the main loop if the external command fails), or emits
-    /// OSC 52 directly when no external command is configured.
+    /// Unified non-blocking clipboard sink: enqueues `gclpr copy` / `pbcopy` on a single
+    /// serialized background worker when available (falling back to OSC 52 on the main loop
+    /// if the external command fails), or emits OSC 52 directly when no external command is
+    /// configured.
     fn copy_to_clipboard(&mut self, text: &str, label: &str, silent_on_ok: bool) {
+        self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
+        let seq = self.clipboard_seq;
         match self.clipboard_backend.copy {
             CopyTransport::Pbcopy | CopyTransport::Gclpr => {
-                clipboard::spawn_external_copy(
+                let worker = self.clipboard_worker.get_or_insert_with(CopyWorker::new);
+                worker.enqueue(
+                    seq,
                     self.clipboard_backend.copy,
                     text.to_string(),
                     label.to_string(),
@@ -1268,10 +1288,15 @@ impl App {
     pub fn on_clipboard_done(&mut self, done: ClipboardDone) {
         match done {
             ClipboardDone::FallbackOsc52 {
+                seq,
                 text,
                 silent_on_ok: _,
                 label,
             } => {
+                if seq != self.clipboard_seq {
+                    // A newer copy has already been issued; drop stale fallback so latest wins.
+                    return;
+                }
                 if let Err(len) = self.emit_osc52(&text) {
                     self.transcript.apply_notice(Notice::warning(format!(
                         "{label} too large to yank via OSC 52 ({} KB > 100 KB limit)",
@@ -1365,7 +1390,8 @@ impl App {
                 .apply_notice(Notice::warning("no URLs found in transcript"));
             return;
         }
-        self.copy_picker = Some(CopyPicker::urls(urls));
+        let can_open = cfg!(test) || self.clipboard_backend.open != OpenTransport::None;
+        self.copy_picker = Some(CopyPicker::urls(urls, can_open));
     }
 
     fn copy_last_code(&mut self) {
@@ -1418,6 +1444,12 @@ impl App {
         }
         #[cfg(not(test))]
         {
+            if self.clipboard_backend.open == OpenTransport::None {
+                self.transcript.apply_notice(Notice::warning(
+                    "cannot open URL on this host (gclpr not configured); press Enter to copy",
+                ));
+                return;
+            }
             clipboard::spawn_open_url(
                 self.clipboard_backend.open,
                 url.to_string(),
@@ -5195,6 +5227,16 @@ mod tests {
         app.osc52_buf.clear();
         app.handle_paste("pasted text".to_string());
         assert!(app.osc52_buf.is_empty());
+
+        // Insert-mode editing keys (Ctrl-W, Ctrl-U, Ctrl-K) must NOT overwrite system clipboard.
+        app.osc52_buf.clear();
+        app.set_composer_text("hello world");
+        app.composer.mode = EditorMode::Insert;
+        app.composer.cursor = edtui::Index2::new(0, 11);
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert!(app.osc52_buf.is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(app.osc52_buf.is_empty());
     }
 
     #[test]
@@ -5351,13 +5393,43 @@ mod tests {
             decode_osc52(&app.osc52_buf),
             "fn main() {\n    println!(\"hi\");\n}"
         );
+
+        // A newer reply with only inline backticks still wins for `zc` (per-reply fallback).
+        app.handle_ui_event(UiEvent::Transcript(serde_json::json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "m_code_3",
+                    "content": { "type": "text", "text": "Now run `bd close honk-9qf.60`." }
+                }
+            }
+        })));
+        app.osc52_buf.clear();
+        app.composer.mode = EditorMode::Normal;
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(decode_osc52(&app.osc52_buf), "bd close honk-9qf.60");
     }
 
     #[test]
-    fn test_on_clipboard_done_osc52_fallback() {
+    fn test_on_clipboard_done_osc52_fallback_drops_stale_seq() {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let mut app = App::new("ses_fb", cmd_tx);
+        app.clipboard_seq = 5;
+
+        // Stale seq (4 < 5) is ignored so an older failed copy cannot overwrite a newer one.
         app.on_clipboard_done(clipboard::ClipboardDone::FallbackOsc52 {
+            seq: 4,
+            text: "stale text".into(),
+            silent_on_ok: false,
+            label: "selection".into(),
+        });
+        assert!(app.osc52_buf.is_empty());
+
+        // Current seq (5 == 5) writes OSC 52.
+        app.on_clipboard_done(clipboard::ClipboardDone::FallbackOsc52 {
+            seq: 5,
             text: "fallback text".into(),
             silent_on_ok: false,
             label: "selection".into(),

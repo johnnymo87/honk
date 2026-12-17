@@ -14,6 +14,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 
 use tokio::sync::mpsc;
 
@@ -25,8 +26,9 @@ pub const OSC52_MAX_B64_BYTES: usize = 100 * 1024;
 /// Messages sent from background clipboard/open worker threads back to the TUI main loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardDone {
-    /// External copy failed; emit OSC 52 on the main thread instead.
+    /// External copy failed; emit OSC 52 on the main thread instead (if `seq` is still latest).
     FallbackOsc52 {
+        seq: u64,
         text: String,
         /// When true (e.g. composer yank), stay silent unless OSC 52 itself fails.
         silent_on_ok: bool,
@@ -34,6 +36,89 @@ pub enum ClipboardDone {
     },
     /// Emit a notice on the transcript (e.g. `open_url` failure).
     Notice(Notice),
+}
+
+struct CopyJob {
+    seq: u64,
+    transport: CopyTransport,
+    text: String,
+    label: String,
+    silent_on_ok: bool,
+    tx: mpsc::UnboundedSender<ClipboardDone>,
+}
+
+/// Single long-lived background worker for external clipboard copies (`gclpr copy` / `pbcopy`).
+///
+/// Serializes copies and coalesces bursts by overwriting any queued-but-unstarted job with
+/// the latest one, so the newest copy always wins.
+pub struct CopyWorker {
+    slot: Arc<(Mutex<Option<CopyJob>>, Condvar)>,
+}
+
+impl Default for CopyWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CopyWorker {
+    pub fn new() -> Self {
+        let slot: Arc<(Mutex<Option<CopyJob>>, Condvar)> =
+            Arc::new((Mutex::new(None), Condvar::new()));
+        let worker_slot = slot.clone();
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*worker_slot;
+            loop {
+                let job = {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    while guard.is_none() {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                    }
+                    guard.take().expect("checked is_some")
+                };
+                if !run_external_copy(job.transport, &job.text) {
+                    let _ = job.tx.send(ClipboardDone::FallbackOsc52 {
+                        seq: job.seq,
+                        text: job.text,
+                        silent_on_ok: job.silent_on_ok,
+                        label: job.label,
+                    });
+                }
+            }
+        });
+        Self { slot }
+    }
+
+    pub fn enqueue(
+        &self,
+        seq: u64,
+        transport: CopyTransport,
+        text: String,
+        label: String,
+        silent_on_ok: bool,
+        tx: mpsc::UnboundedSender<ClipboardDone>,
+    ) {
+        let (lock, cvar) = &*self.slot;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        *guard = Some(CopyJob {
+            seq,
+            transport,
+            text,
+            label,
+            silent_on_ok,
+            tx,
+        });
+        cvar.notify_one();
+    }
 }
 
 /// Which external copy command (if any) is available on this host.
@@ -128,27 +213,6 @@ pub fn write_osc52<W: Write>(writer: &mut W, text: &str) -> Result<(), usize> {
 pub fn is_safe_http_url(url: &str) -> bool {
     (url.starts_with("http://") || url.starts_with("https://"))
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
-}
-
-/// Spawns a background thread to copy `text` via `transport`.
-/// On failure, sends `ClipboardDone::FallbackOsc52` on `tx`.
-pub fn spawn_external_copy(
-    transport: CopyTransport,
-    text: String,
-    label: String,
-    silent_on_ok: bool,
-    tx: mpsc::UnboundedSender<ClipboardDone>,
-) {
-    std::thread::spawn(move || {
-        let ok = run_external_copy(transport, &text);
-        if !ok {
-            let _ = tx.send(ClipboardDone::FallbackOsc52 {
-                text,
-                silent_on_ok,
-                label,
-            });
-        }
-    });
 }
 
 fn run_external_copy(transport: CopyTransport, text: &str) -> bool {
