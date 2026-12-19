@@ -8436,3 +8436,92 @@ fn server_compacting_replay_without_prior_true_and_mid_fold_attach() {
     })));
     assert!(!core.is_compacting());
 }
+
+#[test]
+fn server_compacting_edge_cases_new_run_cursor_reconnect_and_local_compact() {
+    // 1. A new activeRunId (without seeing null for the prior run) clears server_compacting
+    let (mut core, _) = new_test_core();
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "activeRunId": "r1" } } } }
+    })));
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "compacting": true } } } }
+    })));
+    assert!(core.is_compacting());
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "activeRunId": "r2" } } } }
+    })));
+    assert!(
+        !core.is_compacting(),
+        "new activeRunId must clear stale server_compacting from prior run"
+    );
+
+    // 2. Cursor-resume reconnect mid-fold (disconnect -> replay_done with no _honk/reset):
+    // fails safe to false per the disconnect = implicit false contract, and a subsequent
+    // live compacting:false is a clean no-op.
+    let (mut core, _) = new_test_core();
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "activeRunId": "r_cur" } } } }
+    })));
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "compacting": true } } } }
+    })));
+    assert!(core.is_compacting());
+    core.handle(Input::Disconnected);
+    assert!(!core.is_compacting());
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "_honk/replay_done",
+        "params": { "epoch": 1, "seq": 5 }
+    })));
+    assert!(!core.is_compacting());
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "compacting": false } } } }
+    })));
+    assert!(!core.is_compacting());
+
+    // 3. Local /compact running alongside a server compacting:false keeps is_compacting() true
+    // until the /compact turn itself finishes.
+    let (mut core, _) = new_test_core();
+    let effs = core.handle(Input::Line("/compact".into()));
+    let req_id = effs
+        .iter()
+        .find_map(|e| match e {
+            Effect::Request { id, method, .. } if method == "session/prompt" => Some(id),
+            _ => None,
+        })
+        .expect("/compact sends session/prompt");
+    assert!(core.is_compacting());
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "compacting": true } } } }
+    })));
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "compacting": false } } } }
+    })));
+    assert!(
+        core.is_compacting(),
+        "local /compact must stay compacting after server compacting:false"
+    );
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": { "stopReason": "end_turn" }
+    })));
+    assert!(!core.is_compacting());
+}

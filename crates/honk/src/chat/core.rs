@@ -762,7 +762,9 @@ impl ChatCore {
         {
             let prompt = self.prompt_sent.take().unwrap();
             self.run_is_command = false;
-            if !frame.get("error").is_some_and(is_busy_error) {
+            if !frame.get("error").is_some_and(is_busy_error)
+                && !(self.run_state.is_running() && self.run_ownership == Ownership::Foreign)
+            {
                 self.server_compacting = false;
             }
             let mut unstarted_to_queue = Vec::new();
@@ -1200,10 +1202,6 @@ impl ChatCore {
                         }
                     }
 
-                    if let Some(compacting) = honk_wire::compacting_state(u) {
-                        self.server_compacting = compacting;
-                    }
-
                     if let Some(run_opt) = honk_wire::run_state(u) {
                         match run_opt {
                             Some(run_id) => {
@@ -1276,6 +1274,10 @@ impl ChatCore {
                                 }
                             }
                         }
+                    }
+
+                    if let Some(compacting) = honk_wire::compacting_state(u) {
+                        self.server_compacting = compacting;
                     }
                 }
             }
