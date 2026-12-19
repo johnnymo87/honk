@@ -5113,6 +5113,173 @@ async fn test_chat_turn_failed_stock_shape_shows_notice_no_returned_text() {
     let _ = handle.send(UiCommand::Shutdown);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn server_compacting_frames_flow_through_honkd_to_driver_and_activity() {
+    let fake = honk_testgoose::FakeGoose::start().await;
+    fake.advertise_patched(true);
+    let Some(honkd_bin) = find_honkd_bin() else {
+        eprintln!("skipping test: honkd binary not found");
+        return;
+    };
+
+    // Script a turn that runs a pre-turn rolling-memory fold before thought/message chunks.
+    // Gate right after compacting:true (index 1) so the driver observes compacting == true
+    // before compacting:false arrives.
+    fake.script_frames(vec![
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "{sid}",
+                "update": {
+                    "sessionUpdate": "session_info_update",
+                    "_meta": { "goose": { "activeRunId": "run_fold_e2e" } }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "{sid}",
+                "update": {
+                    "sessionUpdate": "session_info_update",
+                    "_meta": { "goose": { "compacting": true } }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "{sid}",
+                "update": {
+                    "sessionUpdate": "session_info_update",
+                    "_meta": { "goose": { "compacting": false } }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "{sid}",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "messageId": "m_th1",
+                    "content": { "type": "text", "text": "thinking now" },
+                    "_meta": { "goose": { "messageId": "m_th1" } }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "{sid}",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "m_a1",
+                    "content": { "type": "text", "text": "done" },
+                    "_meta": { "goose": { "messageId": "m_a1" } }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "{sid}",
+                "update": {
+                    "sessionUpdate": "session_info_update",
+                    "_meta": { "goose": { "activeRunId": null } }
+                }
+            }
+        }),
+    ]);
+    let gate = fake.set_scripted_frame_gate(1);
+
+    let h = HonkdHarness::spawn(&honkd_bin, &fake.url(), fake.secret_file(), None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = DriverOpts::new(
+        h.ws_url(),
+        h.secret(),
+        Target::New {
+            cwd: tmp.path().to_path_buf(),
+            extensions: None,
+            mcp: None,
+        },
+    );
+    let (handle, mut rx) = start(opts).await.expect("start driver");
+
+    let mut attached = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !attached {
+        if let Ok(Some(UiEvent::Attached { .. })) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            attached = true;
+        }
+    }
+    assert!(attached, "driver attached");
+
+    handle
+        .send(UiCommand::Line("trigger fold".into()))
+        .expect("send prompt");
+
+    let mut transcript = honk::tui::transcript::Transcript::new();
+    let mut viewport = honk::tui::transcript::Viewport::default();
+    let mut saw_compacting_phase = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !saw_compacting_phase {
+        if let Ok(Some(evt)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            transcript.apply_ui_event(&evt, &mut viewport);
+            if let UiEvent::State(s) = evt
+                && s.compacting
+                && s.run_state == RunState::Running("run_fold_e2e".into())
+            {
+                assert_eq!(
+                    honk::tui::activity::phase(Some(&s), &transcript),
+                    Some(honk::tui::activity::Phase::Compacting)
+                );
+                saw_compacting_phase = true;
+            }
+        }
+    }
+    assert!(
+        saw_compacting_phase,
+        "driver observed compacting=true and Phase::Compacting while fold gated"
+    );
+
+    // Release remaining scripted frames (compacting:false -> thought -> message -> activeRunId:null)
+    gate.notify_one();
+
+    let mut saw_uncompacted_running = false;
+    let mut became_idle = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !became_idle {
+        if let Ok(Some(evt)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            transcript.apply_ui_event(&evt, &mut viewport);
+            if let UiEvent::State(s) = evt {
+                if !s.compacting && s.run_state == RunState::Running("run_fold_e2e".into()) {
+                    saw_uncompacted_running = true;
+                }
+                if s.run_state == RunState::Idle {
+                    assert!(!s.compacting);
+                    became_idle = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_uncompacted_running,
+        "compacting cleared while turn was still running"
+    );
+    assert!(became_idle, "turn finished cleanly");
+
+    let _ = handle.send(UiCommand::Shutdown);
+}
+
 /// Manual check of `/quote` on a real session against a live honkd (`_honk/quote`, the same
 /// call honk chat and pigeon make; it runs model calls, so it spends):
 /// `HONK_QUOTE_SID=<sid> HONK_QUOTE_URL=ws://127.0.0.1:4280 HONK_SECRET=... [HONK_QUOTE_N=63]

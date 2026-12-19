@@ -32,6 +32,7 @@ pub struct ChatCore {
     pub(crate) is_detached: bool,
     pub(crate) is_reattaching: bool,
     pub(crate) run_is_command: bool,
+    pub(crate) server_compacting: bool,
     pub(crate) detached_buffered_lines: Vec<String>,
     pub(crate) prompt_sent: Option<PromptSent>,
     pub(crate) held_steers: Vec<(String, u32)>,
@@ -95,6 +96,7 @@ impl ChatCore {
             is_detached: false,
             is_reattaching: false,
             run_is_command: false,
+            server_compacting: false,
             detached_buffered_lines: Vec::new(),
             prompt_sent: None,
             held_steers: Vec::new(),
@@ -182,9 +184,11 @@ impl ChatCore {
         self.prompt_sent.is_some()
     }
 
-    /// A local `/compact` turn is in flight or running.
+    /// A local `/compact` turn or a server-side rolling-memory fold is running.
     pub fn is_compacting(&self) -> bool {
-        self.prompt_sent.as_ref().is_some_and(|p| p.is_command) || self.run_is_command
+        self.server_compacting
+            || self.prompt_sent.as_ref().is_some_and(|p| p.is_command)
+            || self.run_is_command
     }
 
     pub fn queued_len(&self) -> usize {
@@ -758,6 +762,11 @@ impl ChatCore {
         {
             let prompt = self.prompt_sent.take().unwrap();
             self.run_is_command = false;
+            if !frame.get("error").is_some_and(is_busy_error)
+                && !(self.run_state.is_running() && self.run_ownership == Ownership::Foreign)
+            {
+                self.server_compacting = false;
+            }
             let mut unstarted_to_queue = Vec::new();
             if let Some(err) = frame.get("error") {
                 if is_busy_error(err) {
@@ -1107,6 +1116,7 @@ impl ChatCore {
                 self.run_state = RunState::Unknown;
                 self.run_ownership = Ownership::Unknown;
                 self.run_is_command = false;
+                self.server_compacting = false;
                 self.last_echo_crid = None;
                 self.replay_echo_matched_inflight = false;
                 self.pending_permissions.clear();
@@ -1195,6 +1205,9 @@ impl ChatCore {
                     if let Some(run_opt) = honk_wire::run_state(u) {
                         match run_opt {
                             Some(run_id) => {
+                                if self.run_state != RunState::Running(run_id.clone()) {
+                                    self.server_compacting = false;
+                                }
                                 self.run_state = RunState::Running(run_id.clone());
                                 if !self.is_replaying {
                                     let echo_crid = self.last_echo_crid.take();
@@ -1225,6 +1238,7 @@ impl ChatCore {
                                 self.run_state = RunState::Idle;
                                 self.run_ownership = Ownership::Unknown;
                                 self.run_is_command = false;
+                                self.server_compacting = false;
                                 self.last_echo_crid = None;
                                 self.replay_echo_matched_inflight = false;
                                 self.pending_permissions.clear();
@@ -1260,6 +1274,10 @@ impl ChatCore {
                                 }
                             }
                         }
+                    }
+
+                    if let Some(compacting) = honk_wire::compacting_state(u) {
+                        self.server_compacting = compacting;
                     }
                 }
             }
@@ -1405,6 +1423,7 @@ impl ChatCore {
         self.run_state = RunState::Unknown;
         self.run_ownership = Ownership::Unknown;
         self.run_is_command = false;
+        self.server_compacting = false;
         self.last_echo_crid = None;
         self.replay_echo_matched_inflight = false;
         self.is_replaying = true;
