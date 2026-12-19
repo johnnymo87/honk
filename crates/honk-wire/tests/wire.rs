@@ -3,7 +3,8 @@ use honk_wire::export::{
     turn_text_at_index,
 };
 use honk_wire::{
-    BlockKey, Blocks, block_key, config_select_options, config_select_value, run_state,
+    BlockKey, Blocks, block_key, compacting_state, config_select_options, config_select_value,
+    run_state,
 };
 use serde_json::Value;
 use std::fs::read_to_string;
@@ -149,6 +150,67 @@ fn test_run_state() {
         "sessionUpdate": "user_message_chunk"
     });
     assert_eq!(run_state(&non_info), None);
+}
+
+#[test]
+fn test_compacting_state() {
+    let start = serde_json::json!({
+        "sessionUpdate": "session_info_update",
+        "_meta": {
+            "goose": {
+                "compacting": true
+            }
+        }
+    });
+    assert_eq!(compacting_state(&start), Some(true));
+    assert_eq!(run_state(&start), None);
+
+    let end = serde_json::json!({
+        "sessionUpdate": "session_info_update",
+        "_meta": {
+            "goose": {
+                "compacting": false
+            }
+        }
+    });
+    assert_eq!(compacting_state(&end), Some(false));
+    assert_eq!(run_state(&end), None);
+
+    let active_run = serde_json::json!({
+        "sessionUpdate": "session_info_update",
+        "_meta": {
+            "goose": {
+                "activeRunId": "run_1"
+            }
+        }
+    });
+    assert_eq!(compacting_state(&active_run), None);
+
+    for bad in [
+        serde_json::json!(null),
+        serde_json::json!("true"),
+        serde_json::json!(1),
+    ] {
+        let non_bool = serde_json::json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": {
+                "goose": {
+                    "compacting": bad
+                }
+            }
+        });
+        assert_eq!(compacting_state(&non_bool), None);
+    }
+
+    let wrong_update = serde_json::json!({
+        "sessionUpdate": "agent_message_chunk",
+        "_meta": {
+            "goose": {
+                "compacting": true
+            }
+        }
+    });
+    assert_eq!(compacting_state(&wrong_update), None);
 }
 
 #[test]

@@ -70,6 +70,15 @@ pub fn run_state(update: &Value) -> Option<Option<String>> {
         _ => None,
     }
 }
+
+/// Some(true) = server compaction/rolling-memory fold started, Some(false) = ended,
+/// None = not a compacting-state update.
+pub fn compacting_state(update: &Value) -> Option<bool> {
+    if update.get("sessionUpdate")?.as_str()? != "session_info_update" {
+        return None;
+    }
+    update.pointer("/_meta/goose/compacting")?.as_bool()
+}
 pub fn text_of(update: &Value) -> Option<&str> {
     update.pointer("/content/text").and_then(Value::as_str)
 }

@@ -27,7 +27,7 @@ const TOOL_LABEL_MAX: usize = 32;
 pub enum Phase {
     /// Another client's turn is waiting on a permission answer.
     NeedsApproval,
-    /// A local `/compact`.
+    /// A local `/compact` or server-side rolling-memory fold.
     Compacting,
     /// Our prompt is sent and its turn has not visibly started.
     Waiting,

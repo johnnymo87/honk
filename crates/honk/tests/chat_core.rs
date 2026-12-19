@@ -8191,3 +8191,248 @@ fn test_undo_slice_notice_and_trash_commands() {
         "restored trash batch trash_42 (4 msgs)"
     );
 }
+
+#[test]
+fn server_compacting_lifecycle_and_steer_allowed() {
+    let (mut core, _) = new_test_core();
+    assert!(!core.is_compacting());
+
+    // Send prompt -> activeRunId -> compacting:true -> steer still works -> compacting:false -> activeRunId:null
+    let effects = core.handle(Input::Line("hello".into()));
+    let (req_id, crid) = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Request { id, method, params } if method == "session/prompt" => Some((
+                id,
+                params["_meta"]["honk"]["client_req_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )),
+            _ => None,
+        })
+        .expect("prompt request");
+
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "update": {
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "m_u1",
+                "content": { "type": "text", "text": "hello" },
+                "_meta": { "honk": { "source": { "client_req_id": crid } } }
+            }
+        }
+    })));
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "_meta": { "goose": { "activeRunId": "run_fold_1" } }
+            }
+        }
+    })));
+    assert!(!core.is_compacting());
+
+    // Fold starts
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "_meta": { "goose": { "compacting": true } }
+            }
+        }
+    })));
+    assert!(core.is_compacting());
+
+    // Unlike local /compact, a rolling-memory fold is a normal turn, so steering still works
+    let steer_effs = core.handle(Input::Line("actually do X".into()));
+    assert!(
+        steer_effs.iter().any(|e| matches!(
+            e,
+            Effect::Request { method, .. } if method == "_goose/unstable/session/steer"
+        )),
+        "steering during server rolling-memory fold must not be blocked like /compact"
+    );
+
+    // Fold ends
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "_meta": { "goose": { "compacting": false } }
+            }
+        }
+    })));
+    assert!(!core.is_compacting());
+
+    // Turn ends normally
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "_meta": { "goose": { "activeRunId": null } }
+            }
+        }
+    })));
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": { "stopReason": "end_turn" }
+    })));
+    assert!(!core.is_compacting());
+}
+
+#[test]
+fn server_compacting_implicit_false_on_run_end_reset_disconnect_and_prompt_reply() {
+    let compacting_true = || {
+        Input::Frame(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "session_info_update",
+                    "_meta": { "goose": { "compacting": true } }
+                }
+            }
+        }))
+    };
+
+    // 1. Cleared by activeRunId: null
+    let (mut core, _) = new_test_core();
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "activeRunId": "r1" } } } }
+    })));
+    core.handle(compacting_true());
+    assert!(core.is_compacting());
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "activeRunId": null } } } }
+    })));
+    assert!(!core.is_compacting());
+
+    // 2. Cleared by _honk/reset
+    let (mut core, _) = new_test_core();
+    core.handle(compacting_true());
+    assert!(core.is_compacting());
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "_honk/reset",
+        "params": {}
+    })));
+    assert!(!core.is_compacting());
+
+    // 3. Cleared by disconnect
+    let (mut core, _) = new_test_core();
+    core.handle(compacting_true());
+    assert!(core.is_compacting());
+    core.handle(Input::Disconnected);
+    assert!(!core.is_compacting());
+
+    // 4. Cleared by prompt reply (even if activeRunId:null and compacting:false were missed)
+    let (mut core, _) = new_test_core();
+    let effects = core.handle(Input::Line("hi".into()));
+    let req_id = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Request { id, method, .. } if method == "session/prompt" => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    core.handle(compacting_true());
+    assert!(core.is_compacting());
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": { "stopReason": "end_turn" }
+    })));
+    assert!(!core.is_compacting());
+
+    // 5. Busy error on our prompt must NOT clear a foreign turn's server_compacting
+    let (mut core, _) = new_test_core();
+    let effects = core.handle(Input::Line("race".into()));
+    let req_id = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Request { id, method, .. } if method == "session/prompt" => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "activeRunId": "foreign_r" } } } }
+    })));
+    core.handle(compacting_true());
+    assert!(core.is_compacting());
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": { "code": -32000, "message": "session already has active run: foreign_r" }
+    })));
+    assert!(
+        core.is_compacting(),
+        "busy error means foreign run is still compacting"
+    );
+}
+
+#[test]
+fn server_compacting_replay_without_prior_true_and_mid_fold_attach() {
+    // False without prior true is a clean no-op
+    let (mut core, _) = new_test_core();
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "_meta": { "goose": { "compacting": false } }
+            }
+        }
+    })));
+    assert!(!core.is_compacting());
+
+    // Mid-fold attach: replay delivers activeRunId + compacting:true + replay_done
+    let mut core = ChatCore::new("s1".into(), ChatOpts::default(), Instant::now());
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "_honk/reset",
+        "params": {}
+    })));
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "activeRunId": "r_mid" } } } }
+    })));
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "compacting": true } } } }
+    })));
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "_honk/replay_done",
+        "params": { "epoch": 1, "seq": 2 }
+    })));
+    assert!(core.is_compacting());
+
+    // Live compacting:false clears it
+    core.handle(Input::Frame(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "update": { "sessionUpdate": "session_info_update", "_meta": { "goose": { "compacting": false } } } }
+    })));
+    assert!(!core.is_compacting());
+}
