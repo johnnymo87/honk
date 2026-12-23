@@ -443,9 +443,15 @@ async fn resume_only_reask_while_parked_attaches_and_gets_reply() {
 async fn resume_only_reask_during_finalizing_window_attaches_and_gets_reply() {
     let fake = FakeGoose::start().await;
     fake.advertise_patched(true);
-    fake.set_export_delay(Some(Duration::from_millis(600)));
+    fake.script_prompt(vec!["finalizing reply text".into()]);
 
-    let h = Honkd::spawn(&fake.url(), fake.secret_file(), &[]).await;
+    let h = Honkd::spawn_with_env(
+        &fake.url(),
+        fake.secret_file(),
+        &[],
+        &[("HONKD_TEST_EXPORT_DELAY_MS", "600")],
+    )
+    .await;
     let mut v1 = Viewer::connect(&h).await;
     let sid = new_session(&mut v1, ".").await;
 

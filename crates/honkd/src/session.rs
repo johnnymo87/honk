@@ -422,8 +422,70 @@ pub struct Session {
     pub ambiguous_export_in_flight: bool,
     pub last_started_upstream: Option<String>,
     pub last_usage: Option<honk_wire::Usage>,
+    pub live_turn_text: Option<LiveTurnText>,
     pub mcp_op_running: bool,
     pub queued_mcp_launches: VecDeque<QueuedMcpLaunch>,
+}
+
+/// Accumulates streamed `agent_message_chunk` text for the currently active turn
+/// so `turn_text` can be computed in O(turn) without exporting the full session.
+/// Reflects what viewers saw streamed (including any notices goose emits as
+/// `agent_message_chunk`), joined across message steps with `push_step`.
+#[derive(Debug, Default)]
+pub struct LiveTurnText {
+    upstream_id: String,
+    /// Ordered assistant message steps for this turn. Each keyed `messageId` is one
+    /// step (using the same blank-line separator rule as `honk_wire::export::turn_text`).
+    /// Chunks without a `messageId` append to the most recent unkeyed step.
+    steps: Vec<(Option<String>, String)>,
+    index: HashMap<String, usize>,
+}
+
+impl LiveTurnText {
+    pub fn new(upstream_id: String) -> Self {
+        Self {
+            upstream_id,
+            steps: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    pub fn push_update(&mut self, update: &Value) {
+        if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
+            return;
+        }
+        let Some(text) = honk_wire::text_of(update) else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let msg_id = update
+            .get("messageId")
+            .or_else(|| update.pointer("/_meta/goose/messageId"))
+            .and_then(Value::as_str);
+        if let Some(id) = msg_id {
+            if let Some(&idx) = self.index.get(id) {
+                self.steps[idx].1.push_str(text);
+            } else {
+                let idx = self.steps.len();
+                self.steps.push((Some(id.to_string()), text.to_string()));
+                self.index.insert(id.to_string(), idx);
+            }
+        } else if let Some((None, existing)) = self.steps.last_mut() {
+            existing.push_str(text);
+        } else {
+            self.steps.push((None, text.to_string()));
+        }
+    }
+
+    pub fn finish(self) -> String {
+        let mut out = String::new();
+        for (_, segment) in &self.steps {
+            honk_wire::export::push_step(&mut out, segment);
+        }
+        out
+    }
 }
 
 pub async fn bump_epoch(
@@ -761,6 +823,7 @@ impl Session {
             }
             ReplayOutcome::Gap | ReplayOutcome::Unsupported => {
                 self.gap_evidenced = true;
+                self.live_turn_text = None;
 
                 // Non-destructive active-run probe after gap:
                 // When a gap occurs during an active turn or inflight prompt, we issue a non-destructive
@@ -803,6 +866,7 @@ impl Session {
                 }
             }
             ReplayOutcome::NotRequested => {
+                self.live_turn_text = None;
                 self.state = ActorState::Live;
                 self.drain_queued_msgs().await;
             }
@@ -1463,6 +1527,7 @@ impl Session {
             return;
         }
         self.state = ActorState::Rebuilding;
+        self.live_turn_text = None;
         self.rebuilding_buffered_frames.clear();
         self.rebuild_token += 1;
         let token = self.rebuild_token;
@@ -1870,6 +1935,7 @@ impl Session {
             && is_session_stream
             && kind == crate::rpc::Kind::Notification
         {
+            self.live_turn_text = None;
             if let Some(update) = frame.pointer("/params/update") {
                 if update.get("sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk")
                     && let Some(msg_id) = update
@@ -1918,6 +1984,10 @@ impl Session {
 
         if is_session_stream {
             if let Some(update) = frame.pointer("/params/update") {
+                if let Some(acc) = self.live_turn_text.as_mut() {
+                    acc.push_update(update);
+                }
+
                 // If user_message_chunk, notify turn core of live user message
                 if update.get("sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk")
                     && let Some(msg_id) = update
@@ -2414,6 +2484,7 @@ impl Session {
                     upstream_id,
                     params,
                 } => {
+                    self.live_turn_text = Some(LiveTurnText::new(upstream_id.clone()));
                     let sid = self.sid.clone();
 
                     if let Some(inf) = self.turn.inflight.as_ref() {
@@ -2660,61 +2731,119 @@ impl Session {
                     user_text,
                     prompt_index,
                     turn,
-                    ..
-                } => match body {
-                    Reply::Error(err) => {
-                        self.handle_reply_text(owners, Reply::Error(err), None, turn)
-                            .await;
-                    }
-                    Reply::Result(result_val) => {
-                        if user_text.is_none() {
-                            self.handle_reply_text(owners, Reply::Result(result_val), None, turn)
-                                .await;
+                    upstream_id,
+                } => {
+                    let live_text =
+                        if self.live_turn_text.as_ref().is_some_and(|acc| {
+                            upstream_id.as_deref() == Some(acc.upstream_id.as_str())
+                        }) {
+                            self.live_turn_text.take().map(LiveTurnText::finish)
                         } else {
-                            for o in &owners {
-                                if let Some(crid) = &o.client_req_id {
-                                    self.finalizing_waiters.entry(crid.clone()).or_default();
-                                }
-                            }
-                            let hub = self.hub.clone();
-                            let sid = self.sid.clone();
-                            let self_tx = self.self_tx.clone();
-                            tokio::spawn(async move {
-                                // Test hook: test-controlled delay before export task to simulate kill between reply and export
-                                if let Ok(delay_str) = std::env::var("HONKD_TEST_EXPORT_DELAY_MS")
-                                    && let Ok(ms) = delay_str.parse::<u64>()
-                                {
-                                    tokio::time::sleep(Duration::from_millis(ms)).await;
-                                }
-                                let export_res = hub.export(&sid).await;
-                                let text = match export_res {
-                                    Ok(exp) => {
-                                        let u_text = user_text.as_deref().unwrap_or("");
-                                        let indexed = prompt_index.and_then(|idx| {
-                                            honk_wire::export::turn_text_at_index(&exp, idx, u_text)
-                                        });
-                                        indexed
-                                            .or_else(|| honk_wire::export::turn_text(&exp, u_text))
+                            None
+                        };
+                    match body {
+                        Reply::Error(err) => {
+                            self.handle_reply_text(owners, Reply::Error(err), None, turn)
+                                .await;
+                        }
+                        Reply::Result(result_val) => {
+                            if user_text.is_none() {
+                                self.handle_reply_text(
+                                    owners,
+                                    Reply::Result(result_val),
+                                    None,
+                                    turn,
+                                )
+                                .await;
+                            } else if let Some(text) = live_text {
+                                // Clean live turn: we observed every streamed agent_message_chunk
+                                // from SendPrompt through Reply, so no full-session export is needed.
+                                let test_delay_ms = std::env::var("HONKD_TEST_EXPORT_DELAY_MS")
+                                    .ok()
+                                    .and_then(|s| s.parse::<u64>().ok());
+                                if let Some(ms) = test_delay_ms {
+                                    for o in &owners {
+                                        if let Some(crid) = &o.client_req_id {
+                                            self.finalizing_waiters
+                                                .entry(crid.clone())
+                                                .or_default();
+                                        }
                                     }
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            "failed to export session {sid} for turn_text: {e:#}"
-                                        );
-                                        None
-                                    }
-                                };
-                                let _ = self_tx
-                                    .send(SessionMsg::ReplyText {
+                                    let self_tx = self.self_tx.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                                        let _ = self_tx
+                                            .send(SessionMsg::ReplyText {
+                                                owners,
+                                                body: Reply::Result(result_val),
+                                                text: Some(text),
+                                                turn,
+                                            })
+                                            .await;
+                                    });
+                                } else {
+                                    self.handle_reply_text(
                                         owners,
-                                        body: Reply::Result(result_val),
-                                        text,
+                                        Reply::Result(result_val),
+                                        Some(text),
                                         turn,
-                                    })
+                                    )
                                     .await;
-                            });
+                                }
+                            } else {
+                                // Incomplete live observation (e.g. mid-turn honkd restart,
+                                // gap/reconnect, or synthesized gap end_turn): fall back to
+                                // session export. If export fails or times out, text stays None
+                                // (omitted on the wire, distinct from Some("")).
+                                for o in &owners {
+                                    if let Some(crid) = &o.client_req_id {
+                                        self.finalizing_waiters.entry(crid.clone()).or_default();
+                                    }
+                                }
+                                let hub = self.hub.clone();
+                                let sid = self.sid.clone();
+                                let self_tx = self.self_tx.clone();
+                                tokio::spawn(async move {
+                                    // Test hook: test-controlled delay before export task to simulate kill between reply and export
+                                    if let Ok(delay_str) =
+                                        std::env::var("HONKD_TEST_EXPORT_DELAY_MS")
+                                        && let Ok(ms) = delay_str.parse::<u64>()
+                                    {
+                                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                                    }
+                                    let export_res = hub.export(&sid).await;
+                                    let text = match export_res {
+                                        Ok(exp) => {
+                                            let u_text = user_text.as_deref().unwrap_or("");
+                                            let indexed = prompt_index.and_then(|idx| {
+                                                honk_wire::export::turn_text_at_index(
+                                                    &exp, idx, u_text,
+                                                )
+                                            });
+                                            indexed.or_else(|| {
+                                                honk_wire::export::turn_text(&exp, u_text)
+                                            })
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                "failed to export session {sid} for turn_text: {e:#}"
+                                            );
+                                            None
+                                        }
+                                    };
+                                    let _ = self_tx
+                                        .send(SessionMsg::ReplyText {
+                                            owners,
+                                            body: Reply::Result(result_val),
+                                            text,
+                                            turn,
+                                        })
+                                        .await;
+                                });
+                            }
                         }
                     }
-                },
+                }
                 Action::NotifySteerUnconsumed { viewer, message_id } => {
                     if let Some((_, is_honk_aware)) = self.viewers.get(&viewer) {
                         if *is_honk_aware {
@@ -3926,6 +4055,7 @@ impl Session {
                     return;
                 }
                 self.reactivating = false;
+                self.live_turn_text = None;
                 let ReactivationData {
                     conn_id,
                     up_handle,
@@ -5702,6 +5832,7 @@ mod tests {
             ambiguous_export_in_flight: false,
             last_started_upstream: None,
             last_usage: seeded_usage,
+            live_turn_text: None,
             mcp_op_running: false,
             queued_mcp_launches: VecDeque::new(),
         };
@@ -5932,6 +6063,7 @@ mod tests {
             ambiguous_export_in_flight: false,
             last_started_upstream: None,
             last_usage: None,
+            live_turn_text: None,
             mcp_op_running: false,
             queued_mcp_launches: VecDeque::new(),
         };
@@ -7853,5 +7985,55 @@ mod tests {
         assert!(!sidecar_p.exists());
         let s = store.lock().await;
         assert!(!s.state().reverts.contains_key(sid));
+    }
+
+    #[test]
+    fn test_live_turn_text_steps_and_filtering() {
+        // Empty accumulator -> ""
+        let acc = LiveTurnText::new("u1".into());
+        assert_eq!(acc.finish(), "");
+
+        // Multi-step with trailing newline top-up, _meta.goose.messageId, unkeyed chunks,
+        // and non-agent_message_chunk updates ignored.
+        let mut acc = LiveTurnText::new("u2".into());
+        acc.push_update(&json!({
+            "sessionUpdate": "user_message_chunk",
+            "messageId": "u-1",
+            "content": { "type": "text", "text": "ignored user" }
+        }));
+        acc.push_update(&json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "t-1",
+            "content": { "type": "text", "text": "ignored thought" }
+        }));
+        acc.push_update(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "m1",
+            "content": { "type": "text", "text": "first " }
+        }));
+        acc.push_update(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "_meta": { "goose": { "messageId": "m1" } },
+            "content": { "type": "text", "text": "step\n" }
+        }));
+        acc.push_update(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "m-empty",
+            "content": { "type": "text", "text": "" }
+        }));
+        acc.push_update(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "m2",
+            "content": { "type": "text", "text": "second step" }
+        }));
+        acc.push_update(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "unkeyed " }
+        }));
+        acc.push_update(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "tail" }
+        }));
+        assert_eq!(acc.finish(), "first step\n\nsecond step\n\nunkeyed tail");
     }
 }

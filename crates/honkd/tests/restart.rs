@@ -712,6 +712,21 @@ async fn steer_during_turn_kill9_restart_correct_delivery_verdict() {
         }),
     );
 
+    // Drain Turn 1's activeRunId: Some and activeRunId: None frames before Turn 2
+    v.wait_for(|f| {
+        f.pointer("/params/update/_meta/goose/activeRunId")
+            .and_then(Value::as_str)
+            .is_some()
+    })
+    .await;
+    v.wait_for(|f| {
+        f.pointer("/params/update/sessionUpdate")
+            .and_then(Value::as_str)
+            == Some("session_info_update")
+            && f.pointer("/params/update/_meta/goose/activeRunId") == Some(&Value::Null)
+    })
+    .await;
+
     // Prompt "second prompt"
     fake.script_prompt((0..10).map(|i| format!("c{i}")).collect());
     v.request(
@@ -720,7 +735,7 @@ async fn steer_during_turn_kill9_restart_correct_delivery_verdict() {
     )
     .await;
 
-    // Wait until run is active
+    // Wait until Turn 2's run is actually active
     v.wait_for(|f| {
         f.pointer("/params/update/_meta/goose/activeRunId")
             .and_then(Value::as_str)

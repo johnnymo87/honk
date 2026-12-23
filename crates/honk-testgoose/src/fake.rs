@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -174,6 +174,8 @@ struct FakeGooseInner {
     session_new_error_reply: Mutex<Option<Value>>,
     session_new_delay: Mutex<Option<Duration>>,
     export_delay: Mutex<Option<Duration>>,
+    export_error: Mutex<Option<String>>,
+    export_calls: AtomicUsize,
     run_announcement_delay: Mutex<Option<Duration>>,
     export_commit_delay: Mutex<Option<Duration>>,
     session_info_error: Mutex<Option<(i64, String)>>,
@@ -264,6 +266,8 @@ impl FakeGoose {
             session_new_error_reply: Mutex::new(None),
             session_new_delay: Mutex::new(None),
             export_delay: Mutex::new(None),
+            export_error: Mutex::new(None),
+            export_calls: AtomicUsize::new(0),
             run_announcement_delay: Mutex::new(None),
             export_commit_delay: Mutex::new(None),
             session_info_error: Mutex::new(None),
@@ -450,6 +454,14 @@ impl FakeGoose {
 
     pub fn set_export_delay(&self, delay: Option<Duration>) {
         *self.state.export_delay.lock().unwrap() = delay;
+    }
+
+    pub fn set_export_error(&self, err: Option<String>) {
+        *self.state.export_error.lock().unwrap() = err;
+    }
+
+    pub fn export_calls(&self) -> usize {
+        self.state.export_calls.load(Ordering::SeqCst)
     }
 
     pub fn set_keepalive_interval(&self, interval: Duration) {
@@ -1216,11 +1228,13 @@ async fn handle_post(
             StatusCode::ACCEPTED.into_response()
         }
         Some("_goose/unstable/session/export") => {
+            state.export_calls.fetch_add(1, Ordering::SeqCst);
             let delay_opt = *state.export_delay.lock().unwrap();
             if let Some(d) = delay_opt {
                 tokio::time::sleep(d).await;
             }
 
+            let err_opt = state.export_error.lock().unwrap().clone();
             let export_val = target_session
                 .as_ref()
                 .and_then(|sid| state.export_data.lock().unwrap().get(sid).cloned())
@@ -1230,13 +1244,24 @@ async fn handle_post(
             if let Some(conn) = conns.get_mut(&conn_id)
                 && let Some(id) = req_id
             {
-                let resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "data": export_val.to_string()
-                    }
-                });
+                let resp = if let Some(msg) = err_opt {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32603,
+                            "message": msg
+                        }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "data": export_val.to_string()
+                        }
+                    })
+                };
                 if let Some(sid) = &target_session {
                     let stream = conn
                         .sessions

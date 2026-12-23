@@ -400,7 +400,7 @@ pub fn turn_text(export: &Value, user_text: &str) -> Option<String> {
 /// are parted by a blank line: glued together they read "…worker.Both are…".
 /// A textless step adds nothing; newlines the previous step already ends with
 /// count toward the blank line.
-fn push_step(out: &mut String, segment: &str) {
+pub fn push_step(out: &mut String, segment: &str) {
     if segment.is_empty() {
         return;
     }
