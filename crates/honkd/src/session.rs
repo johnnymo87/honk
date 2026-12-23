@@ -429,12 +429,14 @@ pub struct Session {
 
 /// Accumulates streamed `agent_message_chunk` text for the currently active turn
 /// so `turn_text` can be computed in O(turn) without exporting the full session.
+/// Reflects what viewers saw streamed (including any notices goose emits as
+/// `agent_message_chunk`), joined across message steps with `push_step`.
 #[derive(Debug, Default)]
 pub struct LiveTurnText {
     upstream_id: String,
     /// Ordered assistant message steps for this turn. Each keyed `messageId` is one
-    /// step (matching `honk_wire::export::turn_text`). Chunks without a `messageId`
-    /// append to the most recent unkeyed step.
+    /// step (using the same blank-line separator rule as `honk_wire::export::turn_text`).
+    /// Chunks without a `messageId` append to the most recent unkeyed step.
     steps: Vec<(Option<String>, String)>,
     index: HashMap<String, usize>,
 }
@@ -1933,6 +1935,7 @@ impl Session {
             && is_session_stream
             && kind == crate::rpc::Kind::Notification
         {
+            self.live_turn_text = None;
             if let Some(update) = frame.pointer("/params/update") {
                 if update.get("sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk")
                     && let Some(msg_id) = update
