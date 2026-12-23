@@ -332,8 +332,26 @@ async fn live_path_prompt_index_drift_falls_back_to_text_match() {
         .await;
     assert_eq!(r1["result"]["stopReason"], "end_turn");
 
-    // Next prompt has prompt_index = 1 in honkd, but goose export was cleared to only have p2 at index 0:
-    fake.script_prompt(vec!["p2".into()]);
+    // Drain Turn 1's activeRunId frames before Turn 2
+    v.wait_for(|f| {
+        f.pointer("/params/update/_meta/goose/activeRunId")
+            .and_then(Value::as_str)
+            .is_some()
+    })
+    .await;
+    v.wait_for(|f| {
+        f.pointer("/params/update/sessionUpdate")
+            .and_then(Value::as_str)
+            == Some("session_info_update")
+            && f.pointer("/params/update/_meta/goose/activeRunId") == Some(&Value::Null)
+    })
+    .await;
+
+    // Next prompt has prompt_index = 1 in honkd, but goose export was cleared to only have p2 at index 0.
+    // Force a mid-turn gap so honkd falls back to export (instead of using streamed chunks) and must
+    // fall back from turn_text_at_index to text match when prompt_index drifts.
+    fake.gap_on_next_resume(&sid);
+    fake.script_prompt((0..40).map(|i| format!("c{i}")).collect());
     fake.set_export_data(
         &sid,
         json!({
@@ -352,13 +370,24 @@ async fn live_path_prompt_index_drift_falls_back_to_text_match() {
         }),
     );
 
-    let r2 = v
-        .call("session/prompt", params(&sid, "p2", "c2", false))
+    let p2_id = v
+        .request("session/prompt", params(&sid, "p2", "c2", false))
         .await;
+    v.wait_for(|f| {
+        f.pointer("/params/update/_meta/goose/activeRunId")
+            .and_then(Value::as_str)
+            .is_some()
+    })
+    .await;
+    fake.kick_stream(&sid);
+    v.wait_for(|f| f.get("method").and_then(Value::as_str) == Some("_honk/gap"))
+        .await;
+
+    let r2 = v.response(&p2_id).await;
     assert_eq!(r2["result"]["stopReason"], "end_turn");
     assert_eq!(
         r2["result"]["_meta"]["honk"]["text"], "reply 2",
-        "live path must fall back to text match when prompt_index drifts: {r2}"
+        "export fallback on live path must fall back to text match when prompt_index drifts: {r2}"
     );
 }
 

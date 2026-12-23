@@ -538,6 +538,7 @@ impl Hub {
                 ambiguous_export_in_flight: false,
                 last_started_upstream: None,
                 last_usage,
+                live_turn_text: None,
                 mcp_op_running: false,
                 queued_mcp_launches: std::collections::VecDeque::new(),
             };
@@ -1495,6 +1496,7 @@ impl Hub {
             ambiguous_export_in_flight: false,
             last_started_upstream: None,
             last_usage: None,
+            live_turn_text: None,
             mcp_op_running: false,
             queued_mcp_launches: std::collections::VecDeque::new(),
         };
@@ -1921,6 +1923,7 @@ impl Hub {
                 ambiguous_export_in_flight: false,
                 last_started_upstream: None,
                 last_usage,
+                live_turn_text: None,
                 mcp_op_running: false,
                 queued_mcp_launches: std::collections::VecDeque::new(),
             };
