@@ -5111,10 +5111,16 @@ async fn test_eager_mailbox_registration_on_initialize() {
 
 #[tokio::test]
 async fn test_eager_mailbox_unreachable_pigeon_is_non_fatal_and_non_blocking() {
-    // Bind and immediately drop a TCP listener to get a guaranteed-refused local port.
+    // Accept TCP connections and never reply so a blocking inline `.await`
+    // would stall `initialize` for the full HTTP client timeout (15s).
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_addr = listener.local_addr().unwrap();
-    drop(listener);
+    let hung_addr = listener.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            sockets.push(sock);
+        }
+    });
 
     let (server_io, client_io) = duplex(4096);
     let (server_rx, server_tx) = tokio::io::split(server_io);
@@ -5123,7 +5129,7 @@ async fn test_eager_mailbox_unreachable_pigeon_is_non_fatal_and_non_blocking() {
 
     let config = SwarmMcpServerConfig {
         session: "20261224_2".into(),
-        pigeon_url: format!("http://{dead_addr}"),
+        pigeon_url: format!("http://{hung_addr}"),
         pigeon_token_file: None,
         honk_url: "http://127.0.0.1:4280/acp".into(),
         honk_secret_file: None,
@@ -5148,7 +5154,7 @@ async fn test_eager_mailbox_unreachable_pigeon_is_non_fatal_and_non_blocking() {
     assert_eq!(init_resp["id"], 1);
     assert!(
         start.elapsed() < Duration::from_secs(2),
-        "initialize must not block on unreachable pigeon"
+        "initialize must not block on slow/hung pigeon"
     );
 
     // Server remains healthy and serves subsequent requests.
@@ -5168,6 +5174,7 @@ async fn test_eager_mailbox_unreachable_pigeon_is_non_fatal_and_non_blocking() {
     drop(client_tx);
     drop(client_rx);
     let _ = server_handle.await;
+    accept_task.abort();
 }
 
 #[tokio::test]
