@@ -2334,6 +2334,7 @@ where
         .timeout(Duration::from_secs(15))
         .build()?;
     let mut self_grant_enabled: Option<bool> = None;
+    let mut eager_mailbox_spawned = false;
 
     let mut line = String::new();
     while reader.read_line(&mut line).await? != 0 {
@@ -2365,6 +2366,19 @@ where
 
         let resp = match method {
             Some("initialize") => {
+                if !eager_mailbox_spawned {
+                    eager_mailbox_spawned = true;
+                    let client = client.clone();
+                    let config = config.clone();
+                    let cwd = resolve_call_cwd(None);
+                    tokio::spawn(async move {
+                        if let Err(e) = ensure_mailbox(&client, &config, cwd.as_deref()).await {
+                            eprintln!(
+                                "honk-swarm: eager mailbox registration failed (will retry on first swarm tool call): {e}"
+                            );
+                        }
+                    });
+                }
                 let version = params
                     .get("protocolVersion")
                     .and_then(Value::as_str)
