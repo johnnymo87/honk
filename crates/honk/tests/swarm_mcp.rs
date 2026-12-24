@@ -28,6 +28,7 @@ async fn send_recv(
 
 #[tokio::test]
 async fn test_protocol_initialize_ping_and_unknown() {
+    let p = StubPigeon::start(Behaviour::default()).await;
     let (server_io, client_io) = duplex(4096);
     let (server_rx, server_tx) = tokio::io::split(server_io);
     let (client_rx, mut client_tx) = tokio::io::split(client_io);
@@ -35,7 +36,7 @@ async fn test_protocol_initialize_ping_and_unknown() {
 
     let config = SwarmMcpServerConfig {
         session: "20261020_owner".into(),
-        pigeon_url: "http://127.0.0.1:4731".into(),
+        pigeon_url: p.url.clone(),
         pigeon_token_file: None,
         honk_url: "http://127.0.0.1:4280/acp".into(),
         honk_secret_file: None,
@@ -4995,4 +4996,308 @@ async fn test_swarm_read_ack_rejected_appends_warning() {
     drop(client_tx);
     drop(client_rx);
     let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn test_eager_mailbox_registration_on_initialize() {
+    let p = StubPigeon::start(Behaviour {
+        swarm_mailbox: (
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "session_id": "gse_eager_1",
+                "backend_session_id": "20261224_1",
+                "created": true,
+                "notify": false,
+            }),
+        ),
+        ..Behaviour::default()
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pigeon_tok = tmp.path().join("pigeon_tok");
+    let honk_sec = tmp.path().join("honk_sec");
+    std::fs::write(&pigeon_tok, "pigeon-secret\n").unwrap();
+    std::fs::write(&honk_sec, "honk-secret\n").unwrap();
+
+    let (server_io, client_io) = duplex(4096);
+    let (server_rx, server_tx) = tokio::io::split(server_io);
+    let (client_rx, mut client_tx) = tokio::io::split(client_io);
+    let mut client_rx = BufReader::new(client_rx);
+
+    let config = SwarmMcpServerConfig {
+        session: "20261224_1".into(),
+        pigeon_url: p.url.clone(),
+        pigeon_token_file: Some(pigeon_tok),
+        honk_url: "http://127.0.0.1:4280/acp".into(),
+        honk_secret_file: Some(honk_sec),
+    };
+
+    let server_handle = tokio::spawn(run_server(config, BufReader::new(server_rx), server_tx));
+
+    let init_resp = send_recv(
+        &mut client_tx,
+        &mut client_rx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(init_resp["id"], 1);
+
+    // Wait up to 2s for the background eager registration to land.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if p.seen().iter().any(|r| r.path == "/goose/swarm-mailbox") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for eager /goose/swarm-mailbox POST; seen={:?}",
+            p.seen()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let seen = p.seen();
+    assert_eq!(seen.len(), 1, "expected 1 request, got {seen:?}");
+    let req = &seen[0];
+    assert_eq!(req.path, "/goose/swarm-mailbox");
+    assert_eq!(req.auth.as_deref(), Some("Bearer pigeon-secret"));
+    assert_eq!(req.body["session_id"], "20261224_1");
+    assert_eq!(req.body["endpoint"], "ws://127.0.0.1:4280/acp");
+    assert_eq!(req.body["auth_token"], "honk-secret");
+    assert_eq!(req.body["label"], "20261224_1");
+    assert!(
+        req.body["cwd"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "expected non-empty cwd in eager registration: {:?}",
+        req.body
+    );
+
+    // A second initialize on the same server must not double-fire eager registration.
+    let init_resp_2 = send_recv(
+        &mut client_tx,
+        &mut client_rx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(init_resp_2["id"], 2);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        p.seen().len(),
+        1,
+        "second initialize should not re-post /goose/swarm-mailbox"
+    );
+
+    drop(client_tx);
+    drop(client_rx);
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn test_eager_mailbox_unreachable_pigeon_is_non_fatal_and_non_blocking() {
+    // Bind and immediately drop a TCP listener to get a guaranteed-refused local port.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let (server_io, client_io) = duplex(4096);
+    let (server_rx, server_tx) = tokio::io::split(server_io);
+    let (client_rx, mut client_tx) = tokio::io::split(client_io);
+    let mut client_rx = BufReader::new(client_rx);
+
+    let config = SwarmMcpServerConfig {
+        session: "20261224_2".into(),
+        pigeon_url: format!("http://{dead_addr}"),
+        pigeon_token_file: None,
+        honk_url: "http://127.0.0.1:4280/acp".into(),
+        honk_secret_file: None,
+    };
+
+    let server_handle = tokio::spawn(run_server(config, BufReader::new(server_rx), server_tx));
+
+    let start = tokio::time::Instant::now();
+    let init_resp = send_recv(
+        &mut client_tx,
+        &mut client_rx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(init_resp["id"], 1);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "initialize must not block on unreachable pigeon"
+    );
+
+    // Server remains healthy and serves subsequent requests.
+    let ping_resp = send_recv(
+        &mut client_tx,
+        &mut client_rx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "ping"
+        }),
+    )
+    .await;
+    assert_eq!(ping_resp["id"], 2);
+    assert_eq!(ping_resp["result"], json!({}));
+
+    drop(client_tx);
+    drop(client_rx);
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn test_eager_mailbox_failure_retries_lazily_on_first_swarm_tool_call() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_handler = calls.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new()
+        .route(
+            "/goose/swarm-mailbox",
+            axum::routing::post(move || {
+                let calls = calls_handler.clone();
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(json!({"error": "starting_up"})),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "ok": true,
+                                "session_id": "gse_recovered",
+                                "backend_session_id": "20261224_3",
+                                "created": true,
+                                "notify": false,
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/swarm/send",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "ok": true,
+                        "msg_id": "msg_retry_ok",
+                        "delivered": true,
+                    })),
+                )
+            }),
+        );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (server_io, client_io) = duplex(4096);
+    let (server_rx, server_tx) = tokio::io::split(server_io);
+    let (client_rx, mut client_tx) = tokio::io::split(client_io);
+    let mut client_rx = BufReader::new(client_rx);
+
+    let config = SwarmMcpServerConfig {
+        session: "20261224_3".into(),
+        pigeon_url: format!("http://{addr}"),
+        pigeon_token_file: None,
+        honk_url: "http://127.0.0.1:4280/acp".into(),
+        honk_secret_file: None,
+    };
+
+    let server_handle = tokio::spawn(run_server(config, BufReader::new(server_rx), server_tx));
+
+    let init_resp = send_recv(
+        &mut client_tx,
+        &mut client_rx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(init_resp["id"], 1);
+
+    // Wait for the eager attempt (which gets 503) to complete.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for eager /goose/swarm-mailbox attempt"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Subsequent swarm_send retries /goose/swarm-mailbox lazily and succeeds.
+    let send_resp = send_recv(
+        &mut client_tx,
+        &mut client_rx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "swarm_send",
+                "arguments": {
+                    "to": "gse_peer",
+                    "message": "hello after eager 503"
+                },
+                "_meta": {
+                    "agent-session-id": "20261224_3"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(
+        send_resp["result"]["isError"],
+        json!(true),
+        "lazy retry should succeed: {send_resp:?}"
+    );
+    assert!(
+        calls.load(Ordering::SeqCst) >= 2,
+        "expected eager + lazy /goose/swarm-mailbox calls, got {}",
+        calls.load(Ordering::SeqCst)
+    );
+
+    drop(client_tx);
+    drop(client_rx);
+    let _ = server_handle.await;
+    server.abort();
 }

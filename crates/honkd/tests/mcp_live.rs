@@ -857,6 +857,12 @@ async fn test_swarm_mcp_self_grant_mid_turn_real_path_e2e() {
     let catalog_path = temp_dir.path().join("opencode.json");
     std::fs::write(&catalog_path, catalog_content.to_string()).expect("write opencode.json");
 
+    // Bind and drop a TCP listener so swarm-mcp's eager registration does not
+    // touch a real pigeon daemon on 127.0.0.1:4731.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_pigeon_url = format!("http://{}", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+
     // 2. Spawn honkd with --mcp-catalog, --mcp-no-confirm honktest, --mcp-self-grant, and swarm config
     let h = Honkd::spawn(
         &g.url(),
@@ -870,7 +876,7 @@ async fn test_swarm_mcp_self_grant_mid_turn_real_path_e2e() {
             "--swarm-mcp-bin",
             honk_bin.to_str().unwrap(),
             "--swarm-pigeon-url",
-            "http://127.0.0.1:4731",
+            &dead_pigeon_url,
         ],
     )
     .await;
@@ -1154,4 +1160,96 @@ async fn test_project_mcp_http_live_e2e() {
         .find(|t| t.contains("projtest_ping"))
         .unwrap_or_else(|| panic!("goose has no projtest_ping tool: {tools:?}"));
     println!("Goose project MCP tool name: {ping}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_swarm_default_eager_mailbox_live_e2e() {
+    let Some(g) = StubGoose::start_or_skip().await else {
+        return;
+    };
+    let Some(honk_bin) = find_honk_bin() else {
+        eprintln!("honk binary not found; skipping test_swarm_default_eager_mailbox_live_e2e");
+        return;
+    };
+
+    let received: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received_handler = received.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pigeon_url = format!("http://{}", listener.local_addr().unwrap());
+    let stub_server = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/goose/swarm-mailbox",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let received = received_handler.clone();
+                async move {
+                    let backend_sid = body
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_string();
+                    received.lock().unwrap().push(body);
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({
+                            "ok": true,
+                            "session_id": format!("gse_live_{backend_sid}"),
+                            "backend_session_id": backend_sid,
+                            "created": true,
+                            "notify": false,
+                        })),
+                    )
+                }
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let h = Honkd::spawn(
+        &g.url(),
+        g.secret_file(),
+        &[
+            "--swarm-default",
+            "--swarm-mcp-bin",
+            honk_bin.to_str().unwrap(),
+            "--swarm-pigeon-url",
+            &pigeon_url,
+        ],
+    )
+    .await;
+
+    let mut v = Viewer::connect(&h).await;
+    let expected_cwd = g
+        .cwd()
+        .canonicalize()
+        .unwrap_or_else(|_| g.cwd().to_path_buf());
+    let sid = new_session(&mut v, expected_cwd.to_str().unwrap()).await;
+
+    // Without calling any swarm tool, honk swarm-mcp must eagerly POST
+    // /goose/swarm-mailbox on startup with the session id and session cwd.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if !received.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for eager /goose/swarm-mailbox POST after session/new"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let calls = received.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "expected 1 eager mailbox POST: {calls:?}");
+    assert_eq!(calls[0]["session_id"], sid);
+    assert_eq!(calls[0]["label"], sid);
+    assert_eq!(
+        calls[0]["cwd"].as_str(),
+        Some(expected_cwd.to_str().unwrap()),
+        "expected eager registration cwd to match session cwd: {:?}",
+        calls[0]
+    );
+
+    stub_server.abort();
 }
