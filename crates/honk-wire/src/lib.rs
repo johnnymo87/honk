@@ -10,6 +10,7 @@ pub use prompt_kind::{Trigger, classify, is_human_prompt};
 
 pub const PROTOCOL: u32 = 1;
 pub const FEATURE_RESUME_ONLY: &str = "resume_only";
+pub const FEATURE_HISTORY_PAGING: &str = "history_paging";
 pub const ERR_UNKNOWN_CLIENT_REQ_ID: i64 = -32004;
 
 pub mod method {
@@ -21,6 +22,7 @@ pub mod method {
     pub const EVICTED: &str = "_honk/evicted";
     pub const NOTICE: &str = "_honk/notice";
     pub const TURN_ERROR: &str = "_honk/turn_error";
+    pub const HISTORY_PAGE: &str = "_honk/history/page";
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -175,6 +177,46 @@ pub struct HonkMeta {
     pub after: Option<Cursor>,
     #[serde(default)]
     pub resume_only: bool,
+    #[serde(default)]
+    pub tail_blocks: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryState {
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(
+        default,
+        rename = "loadedBlocks",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub loaded_blocks: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryPageReq {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    pub before: String,
+    #[serde(default, rename = "limitBlocks")]
+    pub limit_blocks: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryPageReply {
+    pub frames: Vec<Value>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    #[serde(
+        default,
+        rename = "nextBefore",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub next_before: Option<String>,
+    #[serde(default)]
+    pub stale: bool,
 }
 pub fn honk_meta(params: &Value) -> HonkMeta {
     params
