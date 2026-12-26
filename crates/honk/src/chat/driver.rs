@@ -226,6 +226,13 @@ pub struct StateSnapshot {
     pub awaiting_permission: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryLoadKind {
+    Scroll,
+    JumpTop,
+    LoadAll,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiEvent {
     Transcript(Value),
@@ -247,6 +254,16 @@ pub enum UiEvent {
         models: Vec<crate::chat::types::ModelItem>,
         warning: Option<String>,
     },
+    HistoryState(honk_wire::HistoryState),
+    HistoryPageLoaded {
+        frames: Vec<Value>,
+        has_more: bool,
+        next_before: Option<String>,
+        stale: bool,
+        kind: HistoryLoadKind,
+    },
+    HistoryLoadFailed(String),
+    DumpFullHistoryReady(Vec<Value>),
     Fatal(String),
     Exit(i32),
 }
@@ -271,6 +288,17 @@ pub enum UiCommand {
         id: String,
         provider: Option<String>,
         record_recent: bool,
+    },
+    LoadHistoryPage {
+        before: String,
+        limit_blocks: usize,
+        kind: HistoryLoadKind,
+    },
+    LoadAllHistory {
+        before: String,
+    },
+    DumpFullHistory {
+        before: String,
     },
 }
 
@@ -310,6 +338,59 @@ fn id_matches(frame_id: Option<&Value>, expected: u64) -> bool {
     } else {
         false
     }
+}
+
+const HISTORY_BULK_PAGE_BLOCKS: usize = 500;
+
+#[derive(Debug)]
+enum HistoryReqKind {
+    Single { kind: HistoryLoadKind },
+    LoadAll { prev_before: String },
+}
+
+#[derive(Debug)]
+struct DumpHistoryReq {
+    prev_before: String,
+    pages: Vec<Vec<Value>>,
+}
+
+#[derive(Default, Debug)]
+struct HistoryPagingState {
+    pending_id: Option<u64>,
+    req: Option<HistoryReqKind>,
+    pending_dump_id: Option<u64>,
+    dump_req: Option<DumpHistoryReq>,
+}
+
+impl HistoryPagingState {
+    fn reset(&mut self) -> bool {
+        let had_pending = self.pending_id.take().is_some() || self.pending_dump_id.take().is_some();
+        self.req = None;
+        self.dump_req = None;
+        had_pending
+    }
+}
+
+async fn send_history_page_req(
+    core: &mut ChatCore,
+    conn_opt: &mut Option<Conn>,
+    before: &str,
+    limit_blocks: usize,
+) -> Result<u64, String> {
+    let Some(conn) = conn_opt.as_mut() else {
+        return Err("disconnected".to_string());
+    };
+    let id = core.allocate_id();
+    let req = honk_wire::HistoryPageReq {
+        session_id: core.session_id.clone(),
+        before: before.to_string(),
+        limit_blocks: Some(limit_blocks),
+    };
+    let params = serde_json::to_value(req).map_err(|e| format!("encode history page req: {e}"))?;
+    conn.send_request(id, honk_wire::method::HISTORY_PAGE, params)
+        .await
+        .map_err(|e| format!("send history page req: {e}"))?;
+    Ok(id)
 }
 
 #[derive(Default, Debug)]
@@ -581,8 +662,12 @@ fn trigger_disconnect(
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
     live_since: &mut Option<Instant>,
     list_paging: &mut ListPagingState,
+    history_paging: &mut HistoryPagingState,
 ) {
     list_paging.reset();
+    if history_paging.reset() {
+        let _ = ui_tx.send(UiEvent::HistoryLoadFailed("disconnected".to_string()));
+    }
     let effects = core.handle(Input::Disconnected);
     for effect in effects {
         match effect {
@@ -1144,6 +1229,7 @@ async fn run_driver(
     let mut reconnect_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     let mut reconnect_attempt = 1u32;
     let mut list_paging = ListPagingState::default();
+    let mut history_paging = HistoryPagingState::default();
     let mut known_cwd = match &opts.target {
         Target::New { cwd, .. } => Some(cwd.to_string_lossy().to_string()),
         Target::Attach(_) => None,
@@ -1195,6 +1281,7 @@ async fn run_driver(
                                 &ui_tx,
                                 &mut live_since,
                                 &mut list_paging,
+                                &mut history_paging,
                             );
                         }
                         maybe_emit_state(&core, &connection_state, &mut last_state, &ui_tx);
@@ -1231,6 +1318,7 @@ async fn run_driver(
                                 &ui_tx,
                                 &mut live_since,
                                 &mut list_paging,
+                                &mut history_paging,
                             );
                         }
                         maybe_emit_state(&core, &connection_state, &mut last_state, &ui_tx);
@@ -1293,9 +1381,77 @@ async fn run_driver(
                                 &ui_tx,
                                 &mut live_since,
                                 &mut list_paging,
+                                &mut history_paging,
                             );
                         }
                         maybe_emit_state(&core, &connection_state, &mut last_state, &ui_tx);
+                    }
+                    UiCommand::LoadHistoryPage {
+                        before,
+                        limit_blocks,
+                        kind,
+                    } => {
+                        if history_paging.pending_id.is_some() {
+                            continue;
+                        }
+                        match send_history_page_req(&mut core, &mut conn_opt, &before, limit_blocks)
+                            .await
+                        {
+                            Ok(id) => {
+                                history_paging.pending_id = Some(id);
+                                history_paging.req = Some(HistoryReqKind::Single { kind });
+                            }
+                            Err(msg) => {
+                                let _ = ui_tx.send(UiEvent::HistoryLoadFailed(msg));
+                            }
+                        }
+                    }
+                    UiCommand::LoadAllHistory { before } => {
+                        if history_paging.pending_id.is_some() {
+                            continue;
+                        }
+                        match send_history_page_req(
+                            &mut core,
+                            &mut conn_opt,
+                            &before,
+                            HISTORY_BULK_PAGE_BLOCKS,
+                        )
+                        .await
+                        {
+                            Ok(id) => {
+                                history_paging.pending_id = Some(id);
+                                history_paging.req = Some(HistoryReqKind::LoadAll {
+                                    prev_before: before,
+                                });
+                            }
+                            Err(msg) => {
+                                let _ = ui_tx.send(UiEvent::HistoryLoadFailed(msg));
+                            }
+                        }
+                    }
+                    UiCommand::DumpFullHistory { before } => {
+                        if history_paging.pending_dump_id.is_some() {
+                            continue;
+                        }
+                        match send_history_page_req(
+                            &mut core,
+                            &mut conn_opt,
+                            &before,
+                            HISTORY_BULK_PAGE_BLOCKS,
+                        )
+                        .await
+                        {
+                            Ok(id) => {
+                                history_paging.pending_dump_id = Some(id);
+                                history_paging.dump_req = Some(DumpHistoryReq {
+                                    prev_before: before,
+                                    pages: Vec::new(),
+                                });
+                            }
+                            Err(msg) => {
+                                let _ = ui_tx.send(UiEvent::HistoryLoadFailed(msg));
+                            }
+                        }
                     }
                     UiCommand::Shutdown => {
                         if let Some(c) = conn_opt.as_mut() {
@@ -1324,6 +1480,7 @@ async fn run_driver(
                                         &ui_tx,
                                         &mut live_since,
                                         &mut list_paging,
+                                        &mut history_paging,
                                     );
                                 } else {
                                     connection_state = ConnectionState::Live;
@@ -1342,6 +1499,7 @@ async fn run_driver(
                                     &ui_tx,
                                     &mut live_since,
                                     &mut list_paging,
+                                    &mut history_paging,
                                 );
                             }
                         }
@@ -1356,6 +1514,158 @@ async fn run_driver(
             } => {
                 match frame_opt {
                     Some(frame) => {
+                        if let Some(hp_id) = history_paging.pending_id
+                            && id_matches(frame.get("id"), hp_id)
+                            && frame.get("method").is_none()
+                        {
+                            history_paging.pending_id = None;
+                            let req = history_paging.req.take();
+                            if let Some(err) = frame.get("error") {
+                                let msg = err
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("history page request failed");
+                                let _ = ui_tx.send(UiEvent::HistoryLoadFailed(msg.to_string()));
+                                continue;
+                            }
+                            let Some(res) = frame.get("result") else {
+                                let _ = ui_tx.send(UiEvent::HistoryLoadFailed(
+                                    "missing result in history page reply".to_string(),
+                                ));
+                                continue;
+                            };
+                            let reply: honk_wire::HistoryPageReply =
+                                match serde_json::from_value(res.clone()) {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        let _ = ui_tx.send(UiEvent::HistoryLoadFailed(format!(
+                                            "invalid history page reply: {e}"
+                                        )));
+                                        continue;
+                                    }
+                                };
+                            match req {
+                                Some(HistoryReqKind::Single { kind }) => {
+                                    let _ = ui_tx.send(UiEvent::HistoryPageLoaded {
+                                        frames: reply.frames,
+                                        has_more: reply.has_more,
+                                        next_before: reply.next_before,
+                                        stale: reply.stale,
+                                        kind,
+                                    });
+                                }
+                                Some(HistoryReqKind::LoadAll { prev_before }) => {
+                                    let next_cursor = if reply.has_more && !reply.stale {
+                                        reply
+                                            .next_before
+                                            .clone()
+                                            .filter(|nb| nb != &prev_before)
+                                    } else {
+                                        None
+                                    };
+                                    let has_more = next_cursor.is_some();
+                                    let _ = ui_tx.send(UiEvent::HistoryPageLoaded {
+                                        frames: reply.frames,
+                                        has_more,
+                                        next_before: reply.next_before,
+                                        stale: reply.stale,
+                                        kind: HistoryLoadKind::LoadAll,
+                                    });
+                                    if let Some(nb) = next_cursor {
+                                        match send_history_page_req(
+                                            &mut core,
+                                            &mut conn_opt,
+                                            &nb,
+                                            HISTORY_BULK_PAGE_BLOCKS,
+                                        )
+                                        .await
+                                        {
+                                            Ok(id) => {
+                                                history_paging.pending_id = Some(id);
+                                                history_paging.req = Some(
+                                                    HistoryReqKind::LoadAll { prev_before: nb },
+                                                );
+                                            }
+                                            Err(msg) => {
+                                                let _ =
+                                                    ui_tx.send(UiEvent::HistoryLoadFailed(msg));
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                            continue;
+                        }
+
+                        if let Some(dump_id) = history_paging.pending_dump_id
+                            && id_matches(frame.get("id"), dump_id)
+                            && frame.get("method").is_none()
+                        {
+                            history_paging.pending_dump_id = None;
+                            let Some(mut req) = history_paging.dump_req.take() else {
+                                continue;
+                            };
+                            if let Some(err) = frame.get("error") {
+                                let msg = err
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("history page request failed");
+                                let _ = ui_tx.send(UiEvent::HistoryLoadFailed(msg.to_string()));
+                                continue;
+                            }
+                            let Some(res) = frame.get("result") else {
+                                let _ = ui_tx.send(UiEvent::HistoryLoadFailed(
+                                    "missing result in history page reply".to_string(),
+                                ));
+                                continue;
+                            };
+                            let reply: honk_wire::HistoryPageReply =
+                                match serde_json::from_value(res.clone()) {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        let _ = ui_tx.send(UiEvent::HistoryLoadFailed(format!(
+                                            "invalid history page reply: {e}"
+                                        )));
+                                        continue;
+                                    }
+                                };
+                            req.pages.push(reply.frames);
+                            let next_cursor = if reply.has_more && !reply.stale {
+                                reply
+                                    .next_before
+                                    .filter(|nb| nb != &req.prev_before)
+                            } else {
+                                None
+                            };
+                            if let Some(nb) = next_cursor {
+                                match send_history_page_req(
+                                    &mut core,
+                                    &mut conn_opt,
+                                    &nb,
+                                    HISTORY_BULK_PAGE_BLOCKS,
+                                )
+                                .await
+                                {
+                                    Ok(id) => {
+                                        history_paging.pending_dump_id = Some(id);
+                                        req.prev_before = nb;
+                                        history_paging.dump_req = Some(req);
+                                    }
+                                    Err(msg) => {
+                                        let _ = ui_tx.send(UiEvent::HistoryLoadFailed(msg));
+                                    }
+                                }
+                            } else {
+                                let mut all_older = Vec::new();
+                                for mut page in req.pages.into_iter().rev() {
+                                    all_older.append(&mut page);
+                                }
+                                let _ = ui_tx.send(UiEvent::DumpFullHistoryReady(all_older));
+                            }
+                            continue;
+                        }
+
                         if let Some(list_id) = list_paging.pending_id
                             && id_matches(frame.get("id"), list_id)
                             && frame.get("method").is_none()
@@ -1472,11 +1782,18 @@ async fn run_driver(
                             }
                         }
 
+                        let mut replay_history_state: Option<honk_wire::HistoryState> = None;
                         if frame.get("method").and_then(Value::as_str)
                             == Some(honk_wire::method::REPLAY_DONE)
                             && connection_state == ConnectionState::Live
                         {
                             live_since = Some(Instant::now());
+                            if let Some(val) = frame.pointer("/params/history")
+                                && let Ok(hs) =
+                                    serde_json::from_value::<honk_wire::HistoryState>(val.clone())
+                            {
+                                replay_history_state = Some(hs);
+                            }
                             if let Some(conn) = conn_opt.as_mut()
                                 && let Some(Effect::Request { id, method, params }) =
                                     core.auto_refresh_mcp()
@@ -1488,6 +1805,7 @@ async fn run_driver(
                             == Some(honk_wire::method::RESET)
                         {
                             live_since = None;
+                            history_paging.reset();
                         }
 
                         let effects = core.handle(Input::Frame(frame));
@@ -1505,6 +1823,9 @@ async fn run_driver(
                             opts.recent_dir.as_deref(),
                             model_hold_queue.as_ref(),
                         ).await;
+                        if let Some(hs) = replay_history_state {
+                            let _ = ui_tx.send(UiEvent::HistoryState(hs));
+                        }
                         if matches!(action, EffectAction::Exit) {
                             return;
                         }
@@ -1521,6 +1842,7 @@ async fn run_driver(
                                 &ui_tx,
                                 &mut live_since,
                                 &mut list_paging,
+                                &mut history_paging,
                             );
                         }
                         maybe_emit_state(&core, &connection_state, &mut last_state, &ui_tx);
@@ -1538,6 +1860,7 @@ async fn run_driver(
                             &ui_tx,
                             &mut live_since,
                             &mut list_paging,
+                            &mut history_paging,
                         );
                     }
                 }
@@ -1564,6 +1887,7 @@ async fn run_driver(
                             &ui_tx,
                             &mut live_since,
                             &mut list_paging,
+                            &mut history_paging,
                         );
                     }
                 }
@@ -1672,6 +1996,7 @@ async fn run_driver(
                         &ui_tx,
                         &mut live_since,
                         &mut list_paging,
+                        &mut history_paging,
                     );
                 }
                 maybe_emit_state(&core, &connection_state, &mut last_state, &ui_tx);

@@ -177,6 +177,72 @@ impl Transcript {
         }
     }
 
+    /// Prepend older `session/update` frames ahead of existing blocks, skipping any
+    /// block keys already present. Rebuilds `block_indices` and invalidates prefix sums
+    /// while preserving existing `layout_cache` entries (keyed by `BlockKey`).
+    /// Returns the number of newly prepended blocks.
+    pub fn prepend_frames(&mut self, frames: &[Value]) -> usize {
+        let mut tmp = Transcript::new();
+        tmp.color = self.color;
+        tmp.thoughts_expanded = self.thoughts_expanded;
+        tmp.tools_expanded = self.tools_expanded;
+        tmp.json_expanded = self.json_expanded;
+
+        for frame in frames {
+            if frame.get("method").and_then(Value::as_str) == Some("session/update") {
+                tmp.apply_frame(frame);
+            }
+        }
+
+        let mut older_blocks: Vec<Block> = tmp
+            .blocks
+            .into_iter()
+            .filter(|b| !self.block_indices.contains_key(&b.key))
+            .collect();
+
+        if older_blocks.is_empty() {
+            return 0;
+        }
+
+        let added = older_blocks.len();
+        older_blocks.append(&mut self.blocks);
+        self.blocks = older_blocks;
+
+        self.block_indices.clear();
+        for (idx, b) in self.blocks.iter().enumerate() {
+            self.block_indices.insert(b.key.clone(), idx);
+        }
+        self.cached_prefix_sums = None;
+        added
+    }
+
+    /// Render markdown for `older_frames` (deduplicated against currently loaded blocks)
+    /// concatenated before `self.to_markdown()`, without mutating `self`.
+    pub fn to_markdown_with_older(&self, older_frames: &[Value]) -> String {
+        if older_frames.is_empty() {
+            return self.to_markdown();
+        }
+        let mut tmp = Transcript::new();
+        tmp.color = self.color;
+        tmp.thoughts_expanded = self.thoughts_expanded;
+        tmp.tools_expanded = self.tools_expanded;
+        tmp.json_expanded = self.json_expanded;
+        for frame in older_frames {
+            if frame.get("method").and_then(Value::as_str) == Some("session/update") {
+                tmp.apply_frame(frame);
+            }
+        }
+        tmp.blocks
+            .retain(|b| !self.block_indices.contains_key(&b.key));
+        let older_md = tmp.to_markdown();
+        let current_md = self.to_markdown();
+        match (older_md.is_empty(), current_md.is_empty()) {
+            (true, _) => current_md,
+            (false, true) => older_md,
+            (false, false) => format!("{older_md}{current_md}"),
+        }
+    }
+
     fn apply_session_update(&mut self, frame: &Value) {
         let Some(u) = frame.pointer("/params/update") else {
             return;
@@ -2997,6 +3063,42 @@ impl Viewport {
             self.anchor = (transcript.blocks[0].key.clone(), 0);
         }
     }
+
+    /// Notify the viewport that `added_count` older blocks were prepended.
+    /// Because `Viewport::anchor` is keyed by `BlockKey` (not numeric index), the
+    /// visual scroll position is naturally preserved once `Transcript::block_indices`
+    /// is rebuilt.
+    pub fn on_blocks_prepended(&mut self, _added_count: usize) {}
+
+    /// Returns true if the loaded transcript starts at the top row of the viewport:
+    /// either `follow == false` anchored at the first non-empty block row 0, or
+    /// `follow == true` with all loaded blocks fitting within `height` lines.
+    pub fn is_at_top(&self, transcript: &mut Transcript, width: u16, height: usize) -> bool {
+        if transcript.blocks.is_empty() {
+            return true;
+        }
+        if self.follow {
+            return !Self::has_more_than_height_from(transcript, width, height, 0, 0);
+        }
+        if self.anchor.1 != 0 {
+            return false;
+        }
+        let Some(&idx) = transcript.block_indices.get(&self.anchor.0) else {
+            return true;
+        };
+        for j in 0..idx {
+            if transcript.block_height(j, width) > 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns true if all loaded blocks in `transcript` fit within `height` lines.
+    pub fn fits_in_viewport(&self, transcript: &mut Transcript, width: u16, height: usize) -> bool {
+        transcript.blocks.is_empty()
+            || !Self::has_more_than_height_from(transcript, width, height, 0, 0)
+    }
 }
 
 #[cfg(test)]
@@ -5027,5 +5129,119 @@ mod tests {
                 height,
             );
         }
+    }
+
+    #[test]
+    fn test_prepend_frames_preserves_order_dedups_and_rebuilds_indices() {
+        let mut t = Transcript::new();
+        t.apply_frame(&make_chunk_frame("user_message_chunk", "u2", "tail user"));
+        t.apply_frame(&make_chunk_frame(
+            "agent_message_chunk",
+            "a2",
+            "tail assistant",
+        ));
+
+        let older = vec![
+            make_chunk_frame("user_message_chunk", "u1", "older user"),
+            make_chunk_frame("agent_message_chunk", "a1", "older assistant"),
+            // Duplicate of already-loaded block u2: must be skipped.
+            make_chunk_frame("user_message_chunk", "u2", "duplicate tail user"),
+        ];
+
+        let added = t.prepend_frames(&older);
+        assert_eq!(added, 2);
+
+        let keys: Vec<BlockKey> = t.blocks.iter().map(|b| b.key.clone()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                BlockKey::User("u1".into()),
+                BlockKey::Text("a1".into()),
+                BlockKey::User("u2".into()),
+                BlockKey::Text("a2".into()),
+            ]
+        );
+        for (idx, k) in keys.iter().enumerate() {
+            assert_eq!(t.block_indices.get(k), Some(&idx));
+        }
+        // Tail block text must not be overwritten by duplicate frame.
+        assert_eq!(t.blocks[2].text, "tail user");
+
+        // Prepending the same frames again is a no-op.
+        assert_eq!(t.prepend_frames(&older), 0);
+    }
+
+    #[test]
+    fn test_viewport_on_blocks_prepended_preserves_scroll_anchor() {
+        let mut t = Transcript::new();
+        for i in 10..15 {
+            t.apply_frame(&make_chunk_frame(
+                "agent_message_chunk",
+                &format!("a{i}"),
+                &format!("line {i}"),
+            ));
+        }
+        let mut vp = Viewport::new();
+        vp.top(&mut t, 80, 3);
+        assert!(!vp.follow);
+        assert_eq!(vp.anchor, (BlockKey::Text("a10".into()), 0));
+        assert!(vp.is_at_top(&mut t, 80, 3));
+
+        let before_lines: Vec<String> = vp
+            .visible_lines(&mut t, 80, 3)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect();
+
+        let older: Vec<Value> = (0..10)
+            .map(|i| {
+                make_chunk_frame(
+                    "agent_message_chunk",
+                    &format!("a{i}"),
+                    &format!("line {i}"),
+                )
+            })
+            .collect();
+        let added = t.prepend_frames(&older);
+        assert_eq!(added, 10);
+        vp.on_blocks_prepended(added);
+
+        // Scroll anchor stays on a10 (now index 10); viewport does not jump.
+        assert_eq!(vp.anchor, (BlockKey::Text("a10".into()), 0));
+        assert_eq!(
+            t.block_indices.get(&BlockKey::Text("a10".into())),
+            Some(&10)
+        );
+        assert!(!vp.is_at_top(&mut t, 80, 3));
+        let after_lines: Vec<String> = vp
+            .visible_lines(&mut t, 80, 3)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(after_lines, before_lines);
+
+        // Jump to top now shows the oldest block.
+        vp.top(&mut t, 80, 3);
+        assert_eq!(vp.anchor, (BlockKey::Text("a0".into()), 0));
+        assert!(vp.is_at_top(&mut t, 80, 3));
+    }
+
+    #[test]
+    fn test_to_markdown_with_older_does_not_mutate_transcript() {
+        let mut t = Transcript::new();
+        t.apply_frame(&make_chunk_frame("user_message_chunk", "u2", "new q"));
+        t.apply_frame(&make_chunk_frame("agent_message_chunk", "a2", "new a"));
+
+        let older = vec![
+            make_chunk_frame("user_message_chunk", "u1", "old q"),
+            make_chunk_frame("agent_message_chunk", "a1", "old a"),
+            make_chunk_frame("user_message_chunk", "u2", "dup q"),
+        ];
+        let md = t.to_markdown_with_older(&older);
+        assert_eq!(t.blocks.len(), 2, "must not mutate loaded transcript");
+        let old_pos = md.find("old q").unwrap();
+        let new_pos = md.find("new q").unwrap();
+        assert!(old_pos < new_pos);
+        assert!(!md.contains("dup q"));
     }
 }

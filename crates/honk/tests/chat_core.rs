@@ -1662,6 +1662,10 @@ fn test_attach_request_and_id_allocation() {
     assert_eq!(id1, 1);
     assert_eq!(method1, "session/load");
     assert_eq!(params1["sessionId"], "test-session");
+    assert_eq!(
+        params1.pointer("/_meta/honk/tail_blocks"),
+        Some(&json!(honk::chat::core::DEFAULT_TAIL_BLOCKS))
+    );
     assert!(core.is_replaying());
 
     let (id2, method2, _) = core.attach_request();
