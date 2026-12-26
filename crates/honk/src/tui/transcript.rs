@@ -2676,70 +2676,209 @@ impl Viewport {
             return Vec::new();
         }
 
-        transcript.ensure_prefix_sums(width);
-        let (_total_h, v_start, v_end) = {
-            let sums = &transcript.cached_prefix_sums.as_ref().unwrap().sums;
-            let total_h = *sums.last().unwrap_or(&0);
+        if self.follow {
+            return self.tail_lines_with_links(transcript, width, height);
+        }
 
-            if total_h <= height {
-                self.follow = true;
-                self.anchor = (transcript.blocks[0].key.clone(), 0);
-                (total_h, 0, total_h)
-            } else if self.follow {
-                let start = total_h - height;
-                let anchor_idx = sums[1..].partition_point(|&end| end <= start);
-                self.anchor = (
-                    transcript.blocks[anchor_idx].key.clone(),
-                    start - sums[anchor_idx],
-                );
-                (total_h, start, total_h)
+        let n = transcript.blocks.len();
+        let (start_idx, start_offset) =
+            if let Some(&idx) = transcript.block_indices.get(&self.anchor.0) {
+                (idx, self.anchor.1)
             } else {
-                let start = if let Some(&idx) = transcript.block_indices.get(&self.anchor.0) {
-                    let block_h = sums[idx + 1] - sums[idx];
-                    let offset = self.anchor.1.min(block_h.saturating_sub(1));
-                    (sums[idx] + offset).min(total_h.saturating_sub(height))
-                } else {
-                    0
-                };
-                if start + height >= total_h {
-                    self.follow = true;
-                }
-                (total_h, start, (start + height).min(total_h))
-            }
-        };
-
-        let first_idx = {
-            let sums = &transcript.cached_prefix_sums.as_ref().unwrap().sums;
-            sums[1..].partition_point(|&end| end <= v_start)
-        };
-
-        let mut out = Vec::new();
-        for i in first_idx..transcript.blocks.len() {
-            let (b_start, b_end) = {
-                let sums = &transcript.cached_prefix_sums.as_ref().unwrap().sums;
-                (sums[i], sums[i + 1])
+                (0, 0)
             };
-            if b_start >= v_end {
+
+        let mut out = Vec::with_capacity(height);
+        let mut last_idx = start_idx;
+        let mut last_end_row = 0usize;
+        let mut last_block_len = 0usize;
+
+        for i in start_idx..n {
+            let (lines, links) = transcript.render_block_with_links(i, width);
+            let h = lines.len();
+            let slice_start = if i == start_idx {
+                start_offset.min(h.saturating_sub(1))
+            } else {
+                0
+            };
+            if slice_start < h {
+                let need = height - out.len();
+                let slice_end = (slice_start + need).min(h);
+                for row_idx in slice_start..slice_end {
+                    out.push((
+                        lines[row_idx].clone(),
+                        links.get(row_idx).cloned().unwrap_or_default(),
+                    ));
+                }
+                last_idx = i;
+                last_end_row = slice_end;
+                last_block_len = h;
+                if out.len() >= height {
+                    break;
+                }
+            }
+        }
+
+        if out.len() < height {
+            // Anchor was closer to the bottom than `height` (e.g. after resize or collapse),
+            // or total_h <= height: clamp to tail and resume follow mode.
+            self.follow = true;
+            return self.tail_lines_with_links(transcript, width, height);
+        }
+
+        // Check whether at least one line exists below the viewport; if not, we reached bottom.
+        let mut has_more = last_end_row < last_block_len;
+        if !has_more {
+            for j in (last_idx + 1)..n {
+                if transcript.block_height(j, width) > 0 {
+                    has_more = true;
+                    break;
+                }
+            }
+        }
+        if !has_more {
+            self.follow = true;
+        }
+        out
+    }
+
+    fn tail_lines_with_links(
+        &mut self,
+        transcript: &mut Transcript,
+        width: u16,
+        height: usize,
+    ) -> Vec<(Line<'static>, Vec<HyperlinkSpan>)> {
+        let n = transcript.blocks.len();
+        type RenderedBlock = (Arc<[Line<'static>]>, Arc<[Vec<HyperlinkSpan>]>);
+        let mut chunks: Vec<RenderedBlock> = Vec::new();
+        let mut acc = 0usize;
+        let mut reached_start = true;
+        let mut anchor_idx = 0usize;
+        let mut anchor_offset = 0usize;
+        let mut last_nonempty_idx: Option<usize> = None;
+
+        for i in (0..n).rev() {
+            let (lines, links) = transcript.render_block_with_links(i, width);
+            let h = lines.len();
+            let prev_acc = acc;
+            acc += h;
+            if h > 0 {
+                chunks.push((lines, links));
+            }
+            if acc > height {
+                reached_start = false;
+                if prev_acc == height {
+                    // Viewport starts cleanly at offset 0 of the next non-empty block after `i`.
+                    anchor_idx = last_nonempty_idx.unwrap_or(i);
+                    anchor_offset = 0;
+                    chunks.pop();
+                } else {
+                    anchor_idx = i;
+                    anchor_offset = acc - height;
+                }
                 break;
             }
-            let (lines, links) = transcript.render_block_with_links(i, width);
-            let slice_start = v_start.saturating_sub(b_start);
-            let slice_end = if v_end < b_end {
-                v_end - b_start
-            } else {
-                lines.len()
-            };
-            if slice_start < lines.len() {
-                let end = slice_end.min(lines.len());
-                for row_idx in slice_start..end {
+            if h > 0 {
+                last_nonempty_idx = Some(i);
+            }
+        }
+
+        if reached_start {
+            self.follow = true;
+            self.anchor = (transcript.blocks[0].key.clone(), 0);
+            let mut out = Vec::with_capacity(acc);
+            for (lines, links) in chunks.into_iter().rev() {
+                for row_idx in 0..lines.len() {
                     out.push((
                         lines[row_idx].clone(),
                         links.get(row_idx).cloned().unwrap_or_default(),
                     ));
                 }
             }
+            return out;
+        }
+
+        self.anchor = (transcript.blocks[anchor_idx].key.clone(), anchor_offset);
+        let mut out = Vec::with_capacity(height);
+        for (chunk_pos, (lines, links)) in chunks.into_iter().rev().enumerate() {
+            let start_row = if chunk_pos == 0 { anchor_offset } else { 0 };
+            for row_idx in start_row..lines.len() {
+                out.push((
+                    lines[row_idx].clone(),
+                    links.get(row_idx).cloned().unwrap_or_default(),
+                ));
+            }
         }
         out
+    }
+
+    /// Walk backwards from the end of `transcript` to locate the anchor that sits
+    /// `height + extra_up` lines above the bottom.
+    fn resolve_from_tail(
+        &mut self,
+        transcript: &mut Transcript,
+        width: u16,
+        height: usize,
+        extra_up: usize,
+    ) {
+        let n = transcript.blocks.len();
+        let target = height.saturating_add(extra_up);
+        let mut acc = 0usize;
+        let mut last_nonempty_idx: Option<usize> = None;
+
+        for i in (0..n).rev() {
+            let h = transcript.block_height(i, width);
+            let prev_acc = acc;
+            acc += h;
+            if acc > target {
+                let (anchor_idx, anchor_offset) = if prev_acc == target {
+                    (last_nonempty_idx.unwrap_or(i), 0)
+                } else {
+                    (i, acc - target)
+                };
+                self.follow = extra_up == 0;
+                self.anchor = (transcript.blocks[anchor_idx].key.clone(), anchor_offset);
+                return;
+            }
+            if h > 0 {
+                last_nonempty_idx = Some(i);
+            }
+        }
+
+        // Reached block 0 with total_h == acc <= target.
+        if acc <= height {
+            self.follow = true;
+            return;
+        }
+        // height < total_h <= height + extra_up: clamped to top (0, 0).
+        self.follow = false;
+        self.anchor = (transcript.blocks[0].key.clone(), 0);
+    }
+
+    /// Returns true if strictly more than `height` lines exist from `(start_idx, start_offset)`
+    /// through the end of `transcript`.
+    fn has_more_than_height_from(
+        transcript: &mut Transcript,
+        width: u16,
+        height: usize,
+        start_idx: usize,
+        start_offset: usize,
+    ) -> bool {
+        let n = transcript.blocks.len();
+        let mut rem = 0usize;
+        for i in start_idx..n {
+            let h = transcript.block_height(i, width);
+            let avail = if i == start_idx {
+                h.saturating_sub(start_offset.min(h.saturating_sub(1)))
+            } else {
+                h
+            };
+            rem += avail;
+            if rem > height {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn scroll_lines(
@@ -2752,33 +2891,80 @@ impl Viewport {
         if transcript.blocks.is_empty() || height == 0 {
             return;
         }
-        transcript.ensure_prefix_sums(width);
-        let sums = &transcript.cached_prefix_sums.as_ref().unwrap().sums;
-        let total_h = *sums.last().unwrap_or(&0);
-        if total_h <= height {
-            self.follow = true;
+
+        let n = transcript.blocks.len();
+        if self.follow {
+            if delta >= 0 {
+                return;
+            }
+            let up = delta.unsigned_abs() as usize;
+            self.resolve_from_tail(transcript, width, height, up);
             return;
         }
 
-        let max_start = total_h - height;
-        let current_start = if self.follow {
-            max_start
-        } else if let Some(&idx) = transcript.block_indices.get(&self.anchor.0) {
-            let block_h = sums[idx + 1] - sums[idx];
-            let offset = self.anchor.1.min(block_h.saturating_sub(1));
-            sums[idx] + offset
+        let (mut idx, mut offset) = if let Some(&i) = transcript.block_indices.get(&self.anchor.0) {
+            let bh = transcript.block_height(i, width);
+            (i, self.anchor.1.min(bh.saturating_sub(1)))
         } else {
-            0
+            (0, 0)
         };
 
-        let new_start = (current_start as i64 + delta as i64).clamp(0, max_start as i64) as usize;
-        self.follow = new_start >= max_start;
+        if delta < 0 {
+            let up = delta.unsigned_abs() as usize;
+            if up <= offset {
+                offset -= up;
+            } else {
+                let mut rem = up - offset;
+                offset = 0;
+                while idx > 0 && rem > 0 {
+                    idx -= 1;
+                    let h = transcript.block_height(idx, width);
+                    if h >= rem {
+                        offset = h - rem;
+                        rem = 0;
+                    } else {
+                        rem -= h;
+                    }
+                }
+                if rem > 0 {
+                    idx = 0;
+                    offset = 0;
+                }
+            }
+            // If the anchor lands on a 0-height block (e.g. duplicate user) at offset 0,
+            // advance to the next non-empty block if one exists so it matches partition_point.
+            if offset == 0 && transcript.block_height(idx, width) == 0 {
+                while idx + 1 < n && transcript.block_height(idx, width) == 0 {
+                    idx += 1;
+                }
+            }
+        } else if delta > 0 {
+            let mut rem = delta as usize;
+            while idx < n && rem > 0 {
+                let h = transcript.block_height(idx, width);
+                let avail = h.saturating_sub(offset);
+                if rem < avail {
+                    offset += rem;
+                    rem = 0;
+                } else {
+                    rem -= avail;
+                    idx += 1;
+                    offset = 0;
+                }
+            }
+            // Skip any trailing 0-height blocks when offset == 0.
+            while idx < n && offset == 0 && transcript.block_height(idx, width) == 0 {
+                idx += 1;
+            }
+        }
 
-        let anchor_idx = sums[1..].partition_point(|&end| end <= new_start);
-        self.anchor = (
-            transcript.blocks[anchor_idx].key.clone(),
-            new_start - sums[anchor_idx],
-        );
+        if idx >= n || !Self::has_more_than_height_from(transcript, width, height, idx, offset) {
+            self.resolve_from_tail(transcript, width, height, 0);
+            return;
+        }
+
+        self.follow = false;
+        self.anchor = (transcript.blocks[idx].key.clone(), offset);
     }
 
     pub fn half_page(&mut self, dir: i32, transcript: &mut Transcript, width: u16, height: usize) {
@@ -2795,8 +2981,7 @@ impl Viewport {
         if transcript.blocks.is_empty() {
             return;
         }
-        let total_h = transcript.total_height(width);
-        self.follow = total_h <= height;
+        self.follow = !Self::has_more_than_height_from(transcript, width, height, 0, 0);
         self.anchor = (transcript.blocks[0].key.clone(), 0);
     }
 
@@ -4116,11 +4301,15 @@ mod tests {
             transcript.apply_frame(&chunk);
         }
 
-        // Render viewport of height 20
+        // Render viewport of height 20: lazy tail rendering only lays out the visible tail
+        // blocks rather than all 5,000 blocks.
         let lines = viewport.visible_lines(&mut transcript, 80, 20);
         assert_eq!(lines.len(), 20);
         let initial_renders = transcript.render_count;
-        assert_eq!(initial_renders, 5000);
+        assert!(
+            initial_renders <= 20,
+            "expected lazy tail render of <=20 blocks, rendered {initial_renders}"
+        );
 
         // Now stream a chunk into the last block (4999)
         let chunk_last = make_chunk_frame("user_message_chunk", "u_4999", " appended\n");
@@ -4588,6 +4777,255 @@ mod tests {
                 .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
                 .sum();
             assert!(w <= 40, "structured JSON line overflowed 40 ({w}): {l:?}");
+        }
+    }
+
+    #[test]
+    fn test_lazy_viewport_matches_prefix_sum_oracle() {
+        // Reference oracle matching the pre-lazy prefix-sum Viewport behavior.
+        struct OracleViewport {
+            follow: bool,
+            anchor: (BlockKey, usize),
+        }
+        impl OracleViewport {
+            fn new() -> Self {
+                Self {
+                    follow: true,
+                    anchor: (BlockKey::User(String::new()), 0),
+                }
+            }
+            fn visible_lines(
+                &mut self,
+                t: &mut Transcript,
+                width: u16,
+                height: usize,
+            ) -> Vec<Line<'static>> {
+                if t.blocks.is_empty() || height == 0 {
+                    return Vec::new();
+                }
+                let sums = t.prefix_sums(width);
+                let total_h = *sums.last().unwrap_or(&0);
+                let (v_start, v_end) = if total_h <= height {
+                    self.follow = true;
+                    self.anchor = (t.blocks[0].key.clone(), 0);
+                    (0, total_h)
+                } else if self.follow {
+                    let start = total_h - height;
+                    let anchor_idx = sums[1..].partition_point(|&end| end <= start);
+                    self.anchor = (t.blocks[anchor_idx].key.clone(), start - sums[anchor_idx]);
+                    (start, total_h)
+                } else {
+                    let start = if let Some(&idx) = t.block_indices.get(&self.anchor.0) {
+                        let block_h = sums[idx + 1] - sums[idx];
+                        let offset = self.anchor.1.min(block_h.saturating_sub(1));
+                        (sums[idx] + offset).min(total_h.saturating_sub(height))
+                    } else {
+                        0
+                    };
+                    if start + height >= total_h {
+                        self.follow = true;
+                    }
+                    (start, (start + height).min(total_h))
+                };
+                let first_idx = sums[1..].partition_point(|&end| end <= v_start);
+                let mut out = Vec::new();
+                for i in first_idx..t.blocks.len() {
+                    let (b_start, b_end) = (sums[i], sums[i + 1]);
+                    if b_start >= v_end {
+                        break;
+                    }
+                    let lines = t.render_block(i, width);
+                    let slice_start = v_start.saturating_sub(b_start);
+                    let slice_end = if v_end < b_end {
+                        v_end - b_start
+                    } else {
+                        lines.len()
+                    };
+                    if slice_start < lines.len() {
+                        let end = slice_end.min(lines.len());
+                        for row_idx in slice_start..end {
+                            out.push(lines[row_idx].clone());
+                        }
+                    }
+                }
+                out
+            }
+            fn scroll_lines(&mut self, delta: i32, t: &mut Transcript, width: u16, height: usize) {
+                if t.blocks.is_empty() || height == 0 {
+                    return;
+                }
+                let sums = t.prefix_sums(width);
+                let total_h = *sums.last().unwrap_or(&0);
+                if total_h <= height {
+                    self.follow = true;
+                    return;
+                }
+                let max_start = total_h - height;
+                let current_start = if self.follow {
+                    max_start
+                } else if let Some(&idx) = t.block_indices.get(&self.anchor.0) {
+                    let block_h = sums[idx + 1] - sums[idx];
+                    let offset = self.anchor.1.min(block_h.saturating_sub(1));
+                    sums[idx] + offset
+                } else {
+                    0
+                };
+                let new_start =
+                    (current_start as i64 + delta as i64).clamp(0, max_start as i64) as usize;
+                self.follow = new_start >= max_start;
+                let anchor_idx = sums[1..].partition_point(|&end| end <= new_start);
+                self.anchor = (
+                    t.blocks[anchor_idx].key.clone(),
+                    new_start - sums[anchor_idx],
+                );
+            }
+            fn top(&mut self, t: &mut Transcript, width: u16, height: usize) {
+                if t.blocks.is_empty() {
+                    return;
+                }
+                self.follow = t.total_height(width) <= height;
+                self.anchor = (t.blocks[0].key.clone(), 0);
+            }
+            fn bottom(&mut self) {
+                self.follow = true;
+            }
+        }
+
+        // Build a transcript containing multi-line user, duplicate (0-height) user,
+        // thought, tool, and markdown assistant blocks.
+        let build_transcript = || {
+            let mut t = Transcript::new();
+            for i in 0..25 {
+                let text = if i % 5 == 1 || i % 5 == 2 {
+                    // Consecutive identical user messages -> second renders to 0 lines!
+                    format!("duplicate user {}", i / 5)
+                } else {
+                    format!("user message {i} line one\nline two of {i}\n")
+                };
+                t.apply_frame(&make_chunk_frame(
+                    "user_message_chunk",
+                    &format!("u_{i}"),
+                    &text,
+                ));
+                if i % 3 == 0 {
+                    t.apply_frame(&make_chunk_frame(
+                        "agent_thought_chunk",
+                        &format!("th_{i}"),
+                        &format!("thinking step {i}\nmore thought\n"),
+                    ));
+                }
+                t.apply_frame(&make_chunk_frame(
+                    "agent_message_chunk",
+                    &format!("a_{i}"),
+                    &format!("reply {i}\n- item a\n- item b\n"),
+                ));
+            }
+            t
+        };
+
+        for &(width, height) in &[(80u16, 10usize), (40, 7), (80, 500)] {
+            let mut t_lazy = build_transcript();
+            let mut t_oracle = build_transcript();
+            let mut v_lazy = Viewport::new();
+            let mut v_oracle = OracleViewport::new();
+
+            let check = |label: &str,
+                         vl: &mut Viewport,
+                         vo: &mut OracleViewport,
+                         tl: &mut Transcript,
+                         to: &mut Transcript,
+                         w: u16,
+                         h: usize| {
+                let ll = vl.visible_lines(tl, w, h);
+                let lo = vo.visible_lines(to, w, h);
+                assert_eq!(ll, lo, "{label} (w={w}, h={h}): visible lines diverged");
+                assert_eq!(
+                    vl.follow, vo.follow,
+                    "{label} (w={w}, h={h}): follow diverged"
+                );
+            };
+
+            check(
+                "initial follow",
+                &mut v_lazy,
+                &mut v_oracle,
+                &mut t_lazy,
+                &mut t_oracle,
+                width,
+                height,
+            );
+
+            for &delta in &[-1, -3, -7, -20, 4, -50, 2, 15, -5, 1000, -1000, 3, 5, -2] {
+                v_lazy.scroll_lines(delta, &mut t_lazy, width, height);
+                v_oracle.scroll_lines(delta, &mut t_oracle, width, height);
+                check(
+                    &format!("scroll({delta})"),
+                    &mut v_lazy,
+                    &mut v_oracle,
+                    &mut t_lazy,
+                    &mut t_oracle,
+                    width,
+                    height,
+                );
+            }
+
+            v_lazy.top(&mut t_lazy, width, height);
+            v_oracle.top(&mut t_oracle, width, height);
+            check(
+                "top",
+                &mut v_lazy,
+                &mut v_oracle,
+                &mut t_lazy,
+                &mut t_oracle,
+                width,
+                height,
+            );
+
+            v_lazy.scroll_lines(7, &mut t_lazy, width, height);
+            v_oracle.scroll_lines(7, &mut t_oracle, width, height);
+            check(
+                "after top +7",
+                &mut v_lazy,
+                &mut v_oracle,
+                &mut t_lazy,
+                &mut t_oracle,
+                width,
+                height,
+            );
+
+            // Toggle thoughts mid-scroll and resize
+            t_lazy.toggle_thoughts();
+            t_oracle.toggle_thoughts();
+            check(
+                "toggle thoughts",
+                &mut v_lazy,
+                &mut v_oracle,
+                &mut t_lazy,
+                &mut t_oracle,
+                width,
+                height,
+            );
+            check(
+                "widen resize",
+                &mut v_lazy,
+                &mut v_oracle,
+                &mut t_lazy,
+                &mut t_oracle,
+                width + 40,
+                height,
+            );
+
+            v_lazy.bottom(&mut t_lazy, width, height);
+            v_oracle.bottom();
+            check(
+                "bottom",
+                &mut v_lazy,
+                &mut v_oracle,
+                &mut t_lazy,
+                &mut t_oracle,
+                width,
+                height,
+            );
         }
     }
 }

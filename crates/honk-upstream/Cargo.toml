@@ -9,7 +9,6 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
-eventsource-stream.workspace = true
 futures.workspace = true
 reqwest.workspace = true
 serde.workspace = true
