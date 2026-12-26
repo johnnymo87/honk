@@ -7,11 +7,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edtui::EditorMode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::chat::driver::{ConnectionState, StateSnapshot, UiCommand, UiEvent};
+use crate::chat::driver::{ConnectionState, HistoryLoadKind, StateSnapshot, UiCommand, UiEvent};
 use crate::chat::types::Notice;
 use crate::tui::activity;
 use crate::tui::clipboard::{
@@ -28,6 +30,10 @@ use honk_wire::quote::{Empty, Pick, QuoteReply, QuoteReq};
 
 /// Transcript rows kept visible above a maximized composer.
 const MAXIMIZED_TRANSCRIPT_ROWS: u16 = 3;
+
+const HISTORY_BANNER_IDLE: &str =
+    "─── ↑ older history available (scroll up / gg to load more, :load-all for all) ───";
+const HISTORY_BANNER_LOADING: &str = "─── ⟳ loading older history… ───";
 
 /// Blank columns left and right of everything honk chat draws, as in opencode's session
 /// view (`paddingLeft={2} paddingRight={2}` around both transcript and prompt).
@@ -121,6 +127,11 @@ pub struct App {
     pub cmd_tx: mpsc::UnboundedSender<UiCommand>,
     pub last_transcript_area: Rect,
     pub pending_dump: bool,
+    pub history_has_more: bool,
+    pub history_before: Option<String>,
+    pub history_loading: bool,
+    pub pending_dump_older_frames: Option<Vec<Value>>,
+    dump_loading: bool,
     /// First visible visual row of the composer (see `tui::composer`).
     pub composer_scroll: usize,
     /// When set, the directory to store/load recent models in.
@@ -297,6 +308,11 @@ impl App {
             cmd_tx,
             last_transcript_area: Rect::new(0, 0, 80, 24),
             pending_dump: false,
+            history_has_more: false,
+            history_before: None,
+            history_loading: false,
+            pending_dump_older_frames: None,
+            dump_loading: false,
             composer_scroll: 0,
             composer_maximized: false,
             recent_dir: None,
@@ -513,23 +529,38 @@ impl App {
 
         let (width, height) = (
             self.last_transcript_area.width,
-            self.last_transcript_area.height as usize,
+            self.transcript_body_height(),
         );
 
         match action {
             Action::ScrollLines(delta) => {
                 self.viewport
                     .scroll_lines(delta, &mut self.transcript, width, height);
+                if delta < 0 && self.viewport.is_at_top(&mut self.transcript, width, height) {
+                    self.maybe_trigger_history_load(HistoryLoadKind::Scroll);
+                }
             }
             Action::ScrollHalfPage(dir) => {
                 self.viewport
                     .half_page(dir, &mut self.transcript, width, height);
+                if dir < 0 && self.viewport.is_at_top(&mut self.transcript, width, height) {
+                    self.maybe_trigger_history_load(HistoryLoadKind::Scroll);
+                }
             }
             Action::ScrollPage(dir) => {
                 self.viewport.page(dir, &mut self.transcript, width, height);
+                if dir < 0 && self.viewport.is_at_top(&mut self.transcript, width, height) {
+                    self.maybe_trigger_history_load(HistoryLoadKind::Scroll);
+                }
             }
             Action::ScrollTop => {
-                self.viewport.top(&mut self.transcript, width, height);
+                if self.history_has_more
+                    && self.viewport.is_at_top(&mut self.transcript, width, height)
+                {
+                    self.maybe_trigger_history_load(HistoryLoadKind::JumpTop);
+                } else {
+                    self.viewport.top(&mut self.transcript, width, height);
+                }
             }
             Action::ScrollBottom => {
                 self.viewport.bottom(&mut self.transcript, width, height);
@@ -805,8 +836,31 @@ impl App {
             "codes" => {
                 self.open_code_picker();
             }
+            "load-all" => {
+                if self.history_has_more && !self.history_loading {
+                    if let Some(before) = self.history_before.clone() {
+                        self.history_loading = true;
+                        let _ = self.cmd_tx.send(UiCommand::LoadAllHistory { before });
+                    }
+                } else if self.history_loading {
+                    self.transcript
+                        .apply_notice(Notice::info("Already loading older history."));
+                } else {
+                    self.transcript
+                        .apply_notice(Notice::info("All session history is already loaded."));
+                }
+            }
             "dump" => {
-                self.pending_dump = true;
+                if self.history_has_more && !self.dump_loading {
+                    if let Some(before) = self.history_before.clone() {
+                        self.dump_loading = true;
+                        self.transcript
+                            .apply_notice(Notice::info("Loading full history for :dump…"));
+                        let _ = self.cmd_tx.send(UiCommand::DumpFullHistory { before });
+                    }
+                } else if !self.dump_loading {
+                    self.pending_dump = true;
+                }
             }
             cmd if local_command(cmd, "quote").is_some() => {
                 let arg = local_command(cmd, "quote").unwrap_or("").to_string();
@@ -1490,8 +1544,46 @@ impl App {
         Ok(())
     }
 
+    fn should_show_history_banner(&mut self, width: u16, height: usize) -> bool {
+        self.history_has_more
+            && (self
+                .viewport
+                .fits_in_viewport(&mut self.transcript, width, height)
+                || self.viewport.is_at_top(&mut self.transcript, width, height))
+    }
+
+    fn transcript_body_height(&mut self) -> usize {
+        let width = self.last_transcript_area.width;
+        let height = self.last_transcript_area.height as usize;
+        if height > 0 && self.should_show_history_banner(width, height) {
+            height.saturating_sub(1)
+        } else {
+            height
+        }
+    }
+
+    fn maybe_trigger_history_load(&mut self, kind: HistoryLoadKind) {
+        if self.history_has_more
+            && !self.history_loading
+            && let Some(before) = self.history_before.clone()
+        {
+            self.history_loading = true;
+            let _ = self.cmd_tx.send(UiCommand::LoadHistoryPage {
+                before,
+                limit_blocks: crate::chat::core::DEFAULT_TAIL_BLOCKS,
+                kind,
+            });
+        }
+    }
+
     pub fn dump_transcript(&mut self) -> anyhow::Result<()> {
-        let md = self.transcript.to_markdown();
+        let older_frames = self.pending_dump_older_frames.take();
+        let md = match older_frames {
+            Some(ref frames) if !frames.is_empty() => {
+                self.transcript.to_markdown_with_older(frames)
+            }
+            _ => self.transcript.to_markdown(),
+        };
         let mut temp = tempfile::Builder::new()
             .prefix("honk-dump-")
             .suffix(".md")
@@ -1625,7 +1717,63 @@ impl App {
                 self.exit_code = Some(code);
                 self.should_quit = true;
             }
-            UiEvent::Transcript(_) => {}
+            UiEvent::Transcript(frame) => {
+                if frame.get("method").and_then(Value::as_str) == Some(honk_wire::method::RESET) {
+                    self.history_has_more = false;
+                    self.history_before = None;
+                    self.history_loading = false;
+                    self.dump_loading = false;
+                    self.pending_dump_older_frames = None;
+                }
+            }
+            UiEvent::HistoryState(hs) => {
+                self.history_has_more = hs.has_more && hs.before.is_some();
+                self.history_before = hs.before;
+                self.history_loading = false;
+            }
+            UiEvent::HistoryPageLoaded {
+                frames,
+                has_more,
+                next_before,
+                stale,
+                requested_before,
+                kind,
+            } => {
+                if stale {
+                    self.history_loading = false;
+                    if self.history_before.as_deref() == Some(requested_before.as_str()) {
+                        self.history_has_more = false;
+                        self.history_before = None;
+                    }
+                } else {
+                    let added = self.transcript.prepend_frames(&frames);
+                    self.viewport.on_blocks_prepended(added);
+                    self.history_has_more = has_more && next_before.is_some();
+                    self.history_before = next_before;
+                    if kind != HistoryLoadKind::LoadAll || !self.history_has_more {
+                        self.history_loading = false;
+                    }
+                    if kind == HistoryLoadKind::JumpTop {
+                        let width = self.last_transcript_area.width;
+                        let height = self.transcript_body_height();
+                        self.viewport.top(&mut self.transcript, width, height);
+                    }
+                }
+            }
+            UiEvent::HistoryLoadFailed { message, is_dump } => {
+                if is_dump {
+                    self.dump_loading = false;
+                } else {
+                    self.history_loading = false;
+                }
+                self.transcript
+                    .apply_notice(Notice::warning(format!("history: {message}")));
+            }
+            UiEvent::DumpFullHistoryReady(older_frames) => {
+                self.dump_loading = false;
+                self.pending_dump_older_frames = Some(older_frames);
+                self.pending_dump = true;
+            }
             UiEvent::ModelList {
                 provider,
                 current,
@@ -1692,28 +1840,59 @@ impl App {
 
         self.last_transcript_area = transcript_area;
 
-        // 1. Transcript pane: render each pre-wrapped `Line` directly so its
-        // `Line::style` (such as user-message background tint) fills the full
-        // row width without needing trailing whitespace.
+        // 1. Transcript pane: render optional history paging banner at top row, then
+        // each pre-wrapped `Line` directly so its `Line::style` fills the full row width.
+        let show_banner = transcript_area.height > 0
+            && self
+                .should_show_history_banner(transcript_area.width, transcript_area.height as usize);
+        let body_area = if show_banner {
+            let banner_text = if self.history_loading {
+                HISTORY_BANNER_LOADING
+            } else {
+                HISTORY_BANNER_IDLE
+            };
+            let banner_style = if self.transcript.color {
+                Style::default().add_modifier(Modifier::DIM)
+            } else {
+                Style::default()
+            };
+            let banner_line = Line::styled(banner_text, banner_style);
+            let banner_rect = Rect::new(
+                transcript_area.x,
+                transcript_area.y,
+                transcript_area.width,
+                1,
+            );
+            frame.render_widget(banner_line, banner_rect);
+            Rect::new(
+                transcript_area.x,
+                transcript_area.y + 1,
+                transcript_area.width,
+                transcript_area.height.saturating_sub(1),
+            )
+        } else {
+            transcript_area
+        };
+
         let lines = self.viewport.visible_lines_with_links(
             &mut self.transcript,
-            transcript_area.width,
-            transcript_area.height as usize,
+            body_area.width,
+            body_area.height as usize,
         );
         self.link_overlay.with_mut(|fl| {
             for (i, (line, row_links)) in lines.iter().enumerate() {
-                let y = transcript_area.y + i as u16;
-                if y >= transcript_area.bottom() {
+                let y = body_area.y + i as u16;
+                if y >= body_area.bottom() {
                     break;
                 }
-                let row = Rect::new(transcript_area.x, y, transcript_area.width, 1);
+                let row = Rect::new(body_area.x, y, body_area.width, 1);
                 frame.render_widget(line, row);
                 for span in row_links {
-                    let x_start = transcript_area.x.saturating_add(span.col_start);
-                    let x_end = transcript_area
+                    let x_start = body_area.x.saturating_add(span.col_start);
+                    let x_end = body_area
                         .x
                         .saturating_add(span.col_end)
-                        .min(transcript_area.right());
+                        .min(body_area.right());
                     fl.set_row_span(
                         y,
                         x_start,
@@ -1960,7 +2139,13 @@ pub async fn run_app(
 
         if app.pending_dump {
             app.pending_dump = false;
-            let markdown = app.transcript.to_markdown();
+            let older_frames = app.pending_dump_older_frames.take();
+            let markdown = match older_frames {
+                Some(ref frames) if !frames.is_empty() => {
+                    app.transcript.to_markdown_with_older(frames)
+                }
+                _ => app.transcript.to_markdown(),
+            };
 
             // 1. Drop event_stream so crossterm doesn't read stdin while pager runs
             drop(event_stream);
@@ -5435,5 +5620,240 @@ mod tests {
             label: "selection".into(),
         });
         assert_eq!(decode_osc52(&app.osc52_buf), "fallback text");
+    }
+
+    fn make_agent_frame(msg_id: &str, text: &str) -> Value {
+        json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "ses_hist",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": msg_id,
+                    "content": { "type": "text", "text": text }
+                }
+            }
+        })
+    }
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut s = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    #[test]
+    fn test_history_banner_renders_idle_and_loading_at_top() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_hist", cmd_tx);
+        app.handle_ui_event(UiEvent::Transcript(make_agent_frame("a1", "hello")));
+        app.handle_ui_event(UiEvent::HistoryState(honk_wire::HistoryState {
+            has_more: true,
+            before: Some("cur-1".into()),
+            loaded_blocks: Some(1),
+        }));
+
+        let backend = TestBackend::new(100, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(
+            text.contains(HISTORY_BANNER_IDLE),
+            "expected idle banner:\n{text}"
+        );
+
+        app.history_loading = true;
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let text_loading = buffer_text(&terminal);
+        assert!(
+            text_loading.contains(HISTORY_BANNER_LOADING),
+            "expected loading banner:\n{text_loading}"
+        );
+    }
+
+    #[test]
+    fn test_scroll_up_at_top_emits_load_history_page() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_hist", cmd_tx);
+        app.last_transcript_area = Rect::new(0, 0, 80, 5);
+        for i in 0..10 {
+            app.handle_ui_event(UiEvent::Transcript(make_agent_frame(
+                &format!("a{i}"),
+                &format!("line {i}"),
+            )));
+        }
+        app.handle_ui_event(UiEvent::HistoryState(honk_wire::HistoryState {
+            has_more: true,
+            before: Some("cur-10".into()),
+            loaded_blocks: Some(10),
+        }));
+        let body_height = app.transcript_body_height();
+        app.viewport.top(&mut app.transcript, 80, body_height);
+        app.composer.mode = EditorMode::Normal;
+
+        app.handle_key(press(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        let cmd = cmd_rx.try_recv().expect("expected LoadHistoryPage");
+        assert_eq!(
+            cmd,
+            UiCommand::LoadHistoryPage {
+                before: "cur-10".into(),
+                limit_blocks: crate::chat::core::DEFAULT_TAIL_BLOCKS,
+                kind: HistoryLoadKind::Scroll,
+            }
+        );
+    }
+
+    #[test]
+    fn test_gg_jumps_to_top_then_loads_more_and_stays_at_top() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_hist", cmd_tx);
+        app.last_transcript_area = Rect::new(0, 0, 80, 5);
+        for i in 10..20 {
+            app.handle_ui_event(UiEvent::Transcript(make_agent_frame(
+                &format!("a{i}"),
+                &format!("line {i}"),
+            )));
+        }
+        app.handle_ui_event(UiEvent::HistoryState(honk_wire::HistoryState {
+            has_more: true,
+            before: Some("cur-10".into()),
+            loaded_blocks: Some(10),
+        }));
+        app.composer.mode = EditorMode::Normal;
+
+        // First `gg` jumps to top of loaded window without fetching.
+        app.handle_key(press(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_key(press(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(
+            app.viewport.anchor.0,
+            honk_wire::BlockKey::Text("a10".into())
+        );
+
+        // Second `gg` at top emits JumpTop page request.
+        app.handle_key(press(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_key(press(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            UiCommand::LoadHistoryPage {
+                before: "cur-10".into(),
+                limit_blocks: crate::chat::core::DEFAULT_TAIL_BLOCKS,
+                kind: HistoryLoadKind::JumpTop,
+            }
+        );
+
+        // Older page arrives -> prepended and viewport jumps to oldest block.
+        let older: Vec<Value> = (0..10)
+            .map(|i| make_agent_frame(&format!("a{i}"), &format!("line {i}")))
+            .collect();
+        app.handle_ui_event(UiEvent::HistoryPageLoaded {
+            frames: older,
+            has_more: false,
+            next_before: None,
+            stale: false,
+            requested_before: "cur-10".into(),
+            kind: HistoryLoadKind::JumpTop,
+        });
+        assert!(!app.history_loading);
+        assert!(!app.history_has_more);
+        assert_eq!(
+            app.viewport.anchor.0,
+            honk_wire::BlockKey::Text("a0".into())
+        );
+    }
+
+    #[test]
+    fn test_colon_load_all_emits_command() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_hist", cmd_tx);
+        app.handle_ui_event(UiEvent::HistoryState(honk_wire::HistoryState {
+            has_more: true,
+            before: Some("cur-all".into()),
+            loaded_blocks: Some(5),
+        }));
+
+        app.execute_app_command("load-all");
+        assert!(app.history_loading);
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            UiCommand::LoadAllHistory {
+                before: "cur-all".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_colon_dump_with_history_has_more_does_not_mutate_transcript() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_hist", cmd_tx);
+        app.handle_ui_event(UiEvent::Transcript(make_agent_frame("a2", "new body")));
+        app.handle_ui_event(UiEvent::HistoryState(honk_wire::HistoryState {
+            has_more: true,
+            before: Some("cur-dump".into()),
+            loaded_blocks: Some(1),
+        }));
+
+        app.execute_app_command("dump");
+        assert!(!app.pending_dump);
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            UiCommand::DumpFullHistory {
+                before: "cur-dump".into(),
+            }
+        );
+
+        let older = vec![make_agent_frame("a1", "old body")];
+        app.handle_ui_event(UiEvent::DumpFullHistoryReady(older));
+        assert!(app.pending_dump);
+        assert!(app.pending_dump_older_frames.is_some());
+        // Loaded transcript must NOT be bloated by older frames fetched for :dump
+        // (only the original message block + the "Loading full history for :dump…" notice).
+        assert!(
+            !app.transcript
+                .block_indices
+                .contains_key(&honk_wire::BlockKey::Text("a1".into()))
+        );
+        assert_eq!(
+            app.transcript
+                .blocks
+                .iter()
+                .filter(|b| b.kind != crate::tui::BlockKind::Notice)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_zu_and_zc_inspect_only_loaded_window() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = App::new("ses_hist", cmd_tx);
+        app.handle_ui_event(UiEvent::Transcript(make_agent_frame(
+            "a_loaded",
+            "visit https://loaded.example.com\n\n```sh\necho loaded\n```\n",
+        )));
+        app.handle_ui_event(UiEvent::HistoryState(honk_wire::HistoryState {
+            has_more: true,
+            before: Some("cur-older".into()),
+            loaded_blocks: Some(1),
+        }));
+
+        app.composer.mode = EditorMode::Normal;
+        app.handle_key(press(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_key(press(KeyCode::Char('U'), KeyModifiers::SHIFT));
+        let picker = app.copy_picker.as_ref().expect("URL picker should open");
+        assert_eq!(picker.filtered.len(), 1);
+        app.copy_picker = None;
+
+        app.handle_key(press(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_key(press(KeyCode::Char('C'), KeyModifiers::SHIFT));
+        let picker = app.copy_picker.as_ref().expect("code picker should open");
+        assert_eq!(picker.filtered.len(), 1);
     }
 }

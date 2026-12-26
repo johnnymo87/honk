@@ -203,12 +203,77 @@ pub enum RevertDir {
     TrashRestore { batch_id: String },
 }
 
+pub struct ViewerInfo {
+    pub tx: ViewerTx,
+    pub is_honk_aware: bool,
+    pub tail_blocks: Option<usize>,
+}
+
+enum HistoryCursor<'a> {
+    Log { epoch: u64, before_seq: u64 },
+    Upstream { epoch: u64, token: &'a str },
+}
+
+fn parse_history_cursor(before: &str) -> Option<HistoryCursor<'_>> {
+    let mut parts = before.splitn(3, ':');
+    let kind = parts.next()?;
+    let epoch: u64 = parts.next()?.parse().ok()?;
+    let rest = parts.next()?;
+    match kind {
+        "log" => Some(HistoryCursor::Log {
+            epoch,
+            before_seq: rest.parse().ok()?,
+        }),
+        "upstream" if !rest.is_empty() => Some(HistoryCursor::Upstream { epoch, token: rest }),
+        _ => None,
+    }
+}
+
+fn count_distinct_blocks(entries: &[crate::log::Entry]) -> usize {
+    let mut keys = HashSet::new();
+    for entry in entries {
+        let frame = entry.frame();
+        if let Some(key) = frame
+            .pointer("/params/update")
+            .and_then(honk_wire::block_key)
+        {
+            keys.insert(key);
+        }
+    }
+    keys.len()
+}
+
+fn build_history_state(
+    before_seq: Option<u64>,
+    epoch: u64,
+    upstream: &crate::log::UpstreamPageMeta,
+    loaded_blocks: usize,
+) -> honk_wire::HistoryState {
+    let before = if let Some(seq) = before_seq {
+        Some(format!("log:{epoch}:{seq}"))
+    } else if upstream.has_more {
+        upstream
+            .before
+            .as_ref()
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("upstream:{epoch}:{t}"))
+    } else {
+        None
+    };
+    honk_wire::HistoryState {
+        has_more: before.is_some(),
+        before,
+        loaded_blocks: Some(loaded_blocks),
+    }
+}
+
 pub enum SessionMsg {
     // from viewers / hub
     Attach {
         viewer_id: ViewerId,
         viewer: ViewerTx,
         after: Option<honk_wire::Cursor>,
+        tail_blocks: Option<usize>,
         load_id: Value,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
@@ -216,6 +281,13 @@ pub enum SessionMsg {
         viewer_id: ViewerId,
         viewer: ViewerTx,
         is_honk_aware: bool,
+    },
+    HistoryPage {
+        viewer_id: ViewerId,
+        viewer: ViewerTx,
+        id: Value,
+        before: String,
+        limit_blocks: usize,
     },
     Detach {
         viewer_id: ViewerId,
@@ -315,6 +387,7 @@ pub enum SessionMsg {
         export_used: Option<u64>,
         resume_from: Option<u64>,
         client_prompts: usize,
+        upstream_meta: crate::log::UpstreamPageMeta,
     },
     ReplyText {
         owners: Vec<OwnerRef>,
@@ -334,7 +407,7 @@ pub enum SessionMsg {
         token: u64,
         upstream_id: String,
         is_last: bool,
-        result: anyhow::Result<Value>,
+        result: anyhow::Result<(Vec<String>, usize, usize)>,
     },
     ProbeTimeout {
         probe_id: String,
@@ -395,7 +468,7 @@ pub struct Session {
     pub ids: UpstreamIds,
     pub last_processed_session_id: Option<u64>,
     pub last_processed_conn_id: Option<u64>,
-    pub viewers: HashMap<ViewerId, (ViewerTx, bool)>,
+    pub viewers: HashMap<ViewerId, ViewerInfo>,
     pub pending_requests: HashMap<String, PendingSessionRequest>,
     pub pending_server_requests: Vec<crate::state::PendingRequest>,
     pub recently_resolved: HashSet<String>,
@@ -516,6 +589,34 @@ pub async fn bump_epoch(
     Ok(next_epoch)
 }
 
+async fn export_prompt_lookup(
+    hub: &crate::hub::Hub,
+    sid: &str,
+    prompt_index: usize,
+) -> anyhow::Result<(Vec<String>, usize, usize)> {
+    let mut exp = hub
+        .export_tail(sid, crate::hub::INITIAL_EXPORT_MESSAGES)
+        .await?;
+    if exp.has_more() && exp.client_prompt_count().is_none() {
+        drop(exp);
+        exp = hub.export(sid).await?;
+        let prompts = honk_wire::export::client_prompts(&exp);
+        let total = prompts.len();
+        return Ok((prompts, total, 0));
+    }
+    let tail_prompts = honk_wire::export::client_prompts(&exp);
+    let total_prompts = exp.client_prompt_count().unwrap_or(tail_prompts.len());
+    let base_idx = total_prompts.saturating_sub(tail_prompts.len());
+    if prompt_index < base_idx && exp.has_more() {
+        drop(exp);
+        exp = hub.export(sid).await?;
+        let prompts = honk_wire::export::client_prompts(&exp);
+        let total = prompts.len();
+        return Ok((prompts, total, 0));
+    }
+    Ok((tail_prompts, total_prompts, base_idx))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn create_new_generation_from_export(
     sid: &str,
@@ -528,6 +629,7 @@ pub async fn create_new_generation_from_export(
     export_used: Option<u64>,
     resume_from: Option<u64>,
     last_processed_session_id: Option<u64>,
+    upstream_meta: crate::log::UpstreamPageMeta,
 ) -> anyhow::Result<(SessionLog, u64)> {
     let log_path = state_dir.join("sessions").join(format!("{sid}.jsonl"));
 
@@ -582,7 +684,13 @@ pub async fn create_new_generation_from_export(
         (r, None) => r,
     };
 
-    let new_log = crate::log::SessionLog::create(&log_path, next_epoch, max_resume, combined)?;
+    let new_log = crate::log::SessionLog::create_with_meta(
+        &log_path,
+        next_epoch,
+        max_resume,
+        combined,
+        upstream_meta,
+    )?;
     Ok((new_log, next_epoch))
 }
 
@@ -1019,6 +1127,7 @@ impl Session {
                 | SessionMsg::Steer { viewer_id, id, .. }
                 | SessionMsg::Forward { viewer_id, id, .. }
                 | SessionMsg::ModelList { viewer_id, id, .. }
+                | SessionMsg::HistoryPage { viewer_id, id, .. }
                 | SessionMsg::McpOp { viewer_id, id, .. }
                 | SessionMsg::Revert { viewer_id, id, .. } => {
                     let err_resp =
@@ -1364,10 +1473,15 @@ impl Session {
                 }
 
                 let t_export = std::time::Instant::now();
-                let export_val = hub.export(&sid).await?;
+                let export_val = hub
+                    .export_tail(&sid, crate::hub::INITIAL_EXPORT_MESSAGES)
+                    .await?;
                 let d_export = t_export.elapsed();
                 let export_used = honk_wire::export::export_used_tokens(&export_val);
-                let raw_client_prompts = honk_wire::export::client_prompts(&export_val).len();
+                let upstream_meta = export_val.upstream_meta();
+                let raw_client_prompts = export_val
+                    .client_prompt_count()
+                    .unwrap_or_else(|| honk_wire::export::client_prompts(&export_val).len());
                 let frames = honk_wire::export::to_updates(&export_val, &sid);
                 let frame_count = frames.len();
                 let mut keys = HashSet::new();
@@ -1389,6 +1503,7 @@ impl Session {
                     export_used,
                     None,
                     None,
+                    upstream_meta,
                 )
                 .await?;
                 let d_log = t_log.elapsed();
@@ -1497,13 +1612,15 @@ impl Session {
         let n = inf.prompt_index;
         let expected_text = crate::rpc::extract_user_text(&inf.params);
 
-        match self.hub.export(&self.sid).await {
-            Ok(export_val) => {
-                let prompts = honk_wire::export::client_prompts(&export_val);
-                if prompts.len() == n {
+        match export_prompt_lookup(&self.hub, &self.sid, n).await {
+            Ok((prompts, total_prompts, base_idx)) => {
+                let prompt_at_n = n.checked_sub(base_idx).and_then(|i| prompts.get(i));
+                if total_prompts == n {
                     // Goose does not have prompt N; it was never received by goose before the crash.
                     return self.turn.interrupt("not_delivered");
-                } else if prompts.len() > n && prompts[n] == expected_text {
+                } else if total_prompts > n
+                    && prompt_at_n.map(String::as_str) == Some(&expected_text)
+                {
                     // Prompt N is present in export at the expected index: delivered!
                     if self.turn.client_prompts <= n {
                         self.turn.client_prompts = n + 1;
@@ -1517,7 +1634,7 @@ impl Session {
                     self.issue_steer_probe().await;
                     return vec![];
                 } else {
-                    // Out-of-contract: prompts.len() > n but mismatch.
+                    // Out-of-contract: total_prompts > n but mismatch.
                     // Contract: honkd is the sole interactive ACP client for held upstream sessions.
                     // Prompts sent directly to goose by other clients bypassing honkd are out of contract.
                     // Safe side: we err toward NOT re-posting automatically to prevent duplicate or
@@ -1525,7 +1642,7 @@ impl Session {
                     tracing::error!(
                         "Session {}: export prompt at index {n} ({:?}) does not match inflight expected text ({:?})",
                         self.sid,
-                        prompts.get(n),
+                        prompt_at_n,
                         expected_text
                     );
                     return self.turn.interrupt("delivery_unknown");
@@ -1560,10 +1677,16 @@ impl Session {
         let resume_from = self.last_processed_session_id;
 
         tokio::spawn(async move {
-            match hub.export(&sid).await {
+            match hub
+                .export_tail(&sid, crate::hub::INITIAL_EXPORT_MESSAGES)
+                .await
+            {
                 Ok(export_val) => {
                     let export_used = honk_wire::export::export_used_tokens(&export_val);
-                    let client_prompts = honk_wire::export::client_prompts(&export_val).len();
+                    let upstream_meta = export_val.upstream_meta();
+                    let client_prompts = export_val
+                        .client_prompt_count()
+                        .unwrap_or_else(|| honk_wire::export::client_prompts(&export_val).len());
                     let frames = honk_wire::export::to_updates(&export_val, &sid);
                     let mut keys = HashSet::new();
                     for f in &frames {
@@ -1582,6 +1705,7 @@ impl Session {
                             export_used,
                             resume_from,
                             client_prompts,
+                            upstream_meta,
                         })
                         .await;
                 }
@@ -1606,6 +1730,7 @@ impl Session {
         export_used: Option<u64>,
         resume_from: Option<u64>,
         client_prompts: usize,
+        upstream_meta: crate::log::UpstreamPageMeta,
     ) {
         let carried_usage = crate::log::last_usage_frame(self.log.entries());
         let buffered = std::mem::take(&mut self.rebuilding_buffered_frames);
@@ -1620,6 +1745,7 @@ impl Session {
             export_used,
             resume_from,
             self.last_processed_session_id,
+            upstream_meta,
         )
         .await
         {
@@ -1805,6 +1931,7 @@ impl Session {
                             | SessionMsg::Steer { viewer, id, .. }
                             | SessionMsg::Forward { viewer, id, .. }
                             | SessionMsg::ModelList { viewer, id, .. }
+                            | SessionMsg::HistoryPage { viewer, id, .. }
                             | SessionMsg::McpOp { viewer, id, .. }
                             | SessionMsg::Revert { viewer, id, .. } => {
                                 let err_frame =
@@ -1872,8 +1999,8 @@ impl Session {
     }
 
     fn send_msg_to_viewer(&mut self, viewer_id: ViewerId, msg: axum::extract::ws::Message) -> bool {
-        if let Some((tx, _)) = self.viewers.get(&viewer_id) {
-            if !tx.send_frame(msg) {
+        if let Some(info) = self.viewers.get(&viewer_id) {
+            if !info.tx.send_frame(msg) {
                 self.viewers.remove(&viewer_id);
                 return false;
             }
@@ -1887,7 +2014,7 @@ impl Session {
         let legacy_vids: Vec<ViewerId> = self
             .viewers
             .iter()
-            .filter_map(|(vid, (_, is_honk))| if !*is_honk { Some(*vid) } else { None })
+            .filter_map(|(vid, info)| (!info.is_honk_aware).then_some(*vid))
             .collect();
         for vid in legacy_vids {
             self.send_to_viewer(vid, frame.clone());
@@ -2164,13 +2291,13 @@ impl Session {
                                 self.send_to_viewer(viewer_id, resp);
 
                                 if raw_extension_op && frame.get("error").is_none() {
-                                    let viewers: Vec<ViewerId> =
-                                        self.viewers
-                                            .iter()
-                                            .filter_map(|(vid, (_, is_honk_aware))| {
-                                                if *is_honk_aware { Some(*vid) } else { None }
-                                            })
-                                            .collect();
+                                    let viewers: Vec<ViewerId> = self
+                                        .viewers
+                                        .iter()
+                                        .filter_map(|(vid, info)| {
+                                            info.is_honk_aware.then_some(*vid)
+                                        })
+                                        .collect();
                                     for vid in viewers {
                                         let origin = if vid == viewer_id { "you" } else { "other" };
                                         let notif = json!({
@@ -2833,18 +2960,61 @@ impl Session {
                                     {
                                         tokio::time::sleep(Duration::from_millis(ms)).await;
                                     }
-                                    let export_res = hub.export(&sid).await;
-                                    let text = match export_res {
+                                    let u_text = user_text.as_deref().unwrap_or("");
+                                    let text = match hub
+                                        .export_tail(&sid, crate::hub::INITIAL_EXPORT_MESSAGES)
+                                        .await
+                                    {
                                         Ok(exp) => {
-                                            let u_text = user_text.as_deref().unwrap_or("");
-                                            let indexed = prompt_index.and_then(|idx| {
-                                                honk_wire::export::turn_text_at_index(
-                                                    &exp, idx, u_text,
-                                                )
-                                            });
-                                            indexed.or_else(|| {
+                                            let has_more = exp.has_more();
+                                            let tail_text = if !has_more {
+                                                prompt_index
+                                                    .and_then(|idx| {
+                                                        honk_wire::export::turn_text_at_index(
+                                                            &exp, idx, u_text,
+                                                        )
+                                                    })
+                                                    .or_else(|| {
+                                                        honk_wire::export::turn_text(&exp, u_text)
+                                                    })
+                                            } else if let Some(idx) = prompt_index {
+                                                exp.client_prompt_count().and_then(|total| {
+                                                    let tail_len =
+                                                        honk_wire::export::client_prompts(&exp)
+                                                            .len();
+                                                    let base = total.saturating_sub(tail_len);
+                                                    let local = idx.checked_sub(base)?;
+                                                    honk_wire::export::turn_text_at_index(
+                                                        &exp, local, u_text,
+                                                    )
+                                                })
+                                            } else {
                                                 honk_wire::export::turn_text(&exp, u_text)
-                                            })
+                                            };
+                                            if tail_text.is_none() && has_more {
+                                                drop(exp);
+                                                match hub.export(&sid).await {
+                                                    Ok(full_exp) => prompt_index
+                                                        .and_then(|idx| {
+                                                            honk_wire::export::turn_text_at_index(
+                                                                &full_exp, idx, u_text,
+                                                            )
+                                                        })
+                                                        .or_else(|| {
+                                                            honk_wire::export::turn_text(
+                                                                &full_exp, u_text,
+                                                            )
+                                                        }),
+                                                    Err(e) => {
+                                                        tracing::warn!(
+                                                            "failed to full-export session {sid} for turn_text: {e:#}"
+                                                        );
+                                                        None
+                                                    }
+                                                }
+                                            } else {
+                                                tail_text
+                                            }
                                         }
                                         Err(e) => {
                                             tracing::warn!(
@@ -2867,8 +3037,8 @@ impl Session {
                     }
                 }
                 Action::NotifySteerUnconsumed { viewer, message_id } => {
-                    if let Some((_, is_honk_aware)) = self.viewers.get(&viewer) {
-                        if *is_honk_aware {
+                    if let Some(info) = self.viewers.get(&viewer) {
+                        if info.is_honk_aware {
                             let notify_frame = json!({
                                 "jsonrpc": "2.0",
                                 "method": "_honk/steer_unconsumed",
@@ -3089,12 +3259,23 @@ impl Session {
                 viewer_id,
                 viewer,
                 after,
+                tail_blocks,
                 load_id,
                 reply,
             } => {
+                let tail_blocks = tail_blocks.filter(|&n| n > 0);
                 let (reset, entries) = match self.log.resume(after.as_ref()) {
                     crate::log::Resume::Reset(e) => (true, e),
                     crate::log::Resume::Delta(e) => (false, e),
+                };
+                let (entries, before_seq) = if reset {
+                    if let Some(limit) = tail_blocks {
+                        crate::log::tail_slice_turn_aligned(entries, limit)
+                    } else {
+                        (entries, None)
+                    }
+                } else {
+                    (entries, None)
                 };
                 let head = self.log.head();
 
@@ -3143,17 +3324,29 @@ impl Session {
                     load_reply_frame.to_string().into(),
                 ));
 
-                let last_error = self.listed_turn_error_json().await;
+                let mut replay_done_params = json!({
+                    "sessionId": self.sid,
+                    "epoch": head.epoch,
+                    "seq": head.seq,
+                    "running": self.turn.is_running(),
+                    "lastError": self.listed_turn_error_json().await,
+                });
+                if reset && (tail_blocks.is_some() || self.log.upstream_meta().has_more) {
+                    let history = build_history_state(
+                        before_seq,
+                        head.epoch,
+                        self.log.upstream_meta(),
+                        count_distinct_blocks(entries),
+                    );
+                    if tail_blocks.is_some() || history.has_more {
+                        replay_done_params["history"] =
+                            serde_json::to_value(&history).unwrap_or(Value::Null);
+                    }
+                }
                 let replay_done_frame = json!({
                     "jsonrpc": "2.0",
                     "method": "_honk/replay_done",
-                    "params": {
-                        "sessionId": self.sid,
-                        "epoch": head.epoch,
-                        "seq": head.seq,
-                        "running": self.turn.is_running(),
-                        "lastError": last_error,
-                    }
+                    "params": replay_done_params,
                 });
                 msgs.push(axum::extract::ws::Message::Text(
                     replay_done_frame.to_string().into(),
@@ -3179,7 +3372,14 @@ impl Session {
                 };
                 let sent_ok = viewer.send_replay(batch);
                 if sent_ok {
-                    self.viewers.insert(viewer_id, (viewer, true));
+                    self.viewers.insert(
+                        viewer_id,
+                        ViewerInfo {
+                            tx: viewer,
+                            is_honk_aware: true,
+                            tail_blocks,
+                        },
+                    );
                 }
                 let _ = reply.send(sent_ok);
             }
@@ -3189,6 +3389,129 @@ impl Session {
                 is_honk_aware,
             } => {
                 self.attach_live(viewer_id, viewer, is_honk_aware);
+            }
+            SessionMsg::HistoryPage {
+                viewer_id,
+                viewer,
+                id,
+                before,
+                limit_blocks,
+            } => {
+                if matches!(self.state, ActorState::Reattaching | ActorState::Rebuilding) {
+                    self.queue_msg(
+                        viewer_id,
+                        id.clone(),
+                        SessionMsg::HistoryPage {
+                            viewer_id,
+                            viewer,
+                            id,
+                            before,
+                            limit_blocks,
+                        },
+                    );
+                    return;
+                }
+                let Some(cursor) = parse_history_cursor(&before) else {
+                    let err = crate::rpc::error(id, -32602, "invalid history cursor", None);
+                    self.send_to_viewer_or_fallback(viewer_id, &viewer, err);
+                    return;
+                };
+                let head = self.log.head();
+                let cursor_epoch = match cursor {
+                    HistoryCursor::Log { epoch, .. } | HistoryCursor::Upstream { epoch, .. } => {
+                        epoch
+                    }
+                };
+                if cursor_epoch != head.epoch {
+                    let reply = honk_wire::HistoryPageReply {
+                        frames: Vec::new(),
+                        has_more: false,
+                        next_before: None,
+                        stale: true,
+                    };
+                    let resp = crate::rpc::response(
+                        id,
+                        serde_json::to_value(reply).unwrap_or(Value::Null),
+                    );
+                    self.send_to_viewer_or_fallback(viewer_id, &viewer, resp);
+                    return;
+                }
+                match cursor {
+                    HistoryCursor::Log { before_seq, .. } => {
+                        let (slice, prev_before_seq) = crate::log::page_before_turn_aligned(
+                            self.log.entries(),
+                            before_seq,
+                            limit_blocks,
+                        );
+                        let frames: Vec<Value> = slice.iter().map(|e| e.frame()).collect();
+                        let next_before = if let Some(seq) = prev_before_seq {
+                            Some(format!("log:{}:{}", head.epoch, seq))
+                        } else if self.log.upstream_meta().has_more {
+                            self.log
+                                .upstream_meta()
+                                .before
+                                .as_ref()
+                                .filter(|t| !t.is_empty())
+                                .map(|t| format!("upstream:{}:{t}", head.epoch))
+                        } else {
+                            None
+                        };
+                        let reply = honk_wire::HistoryPageReply {
+                            frames,
+                            has_more: next_before.is_some(),
+                            next_before,
+                            stale: false,
+                        };
+                        let resp = crate::rpc::response(
+                            id,
+                            serde_json::to_value(reply).unwrap_or(Value::Null),
+                        );
+                        self.send_to_viewer_or_fallback(viewer_id, &viewer, resp);
+                    }
+                    HistoryCursor::Upstream { token, .. } => {
+                        let hub = self.hub.clone();
+                        let sid = self.sid.clone();
+                        let token = token.to_string();
+                        let epoch = head.epoch;
+                        tokio::spawn(async move {
+                            let resp = match hub
+                                .export_page(&sid, Some(limit_blocks.max(200)), Some(&token))
+                                .await
+                            {
+                                Ok(exp) => {
+                                    let frames = honk_wire::export::to_updates(&exp, &sid);
+                                    let next_before = if exp.has_more() {
+                                        exp.next_before()
+                                            .filter(|t| !t.is_empty())
+                                            .map(|t| format!("upstream:{epoch}:{t}"))
+                                    } else {
+                                        None
+                                    };
+                                    let has_more = next_before.is_some();
+                                    let reply = honk_wire::HistoryPageReply {
+                                        frames,
+                                        has_more,
+                                        next_before,
+                                        stale: false,
+                                    };
+                                    crate::rpc::response(
+                                        id,
+                                        serde_json::to_value(reply).unwrap_or(Value::Null),
+                                    )
+                                }
+                                Err(e) => crate::rpc::error(
+                                    id,
+                                    -32603,
+                                    format!("failed to load history page: {e:#}"),
+                                    None,
+                                ),
+                            };
+                            let _ = viewer.send_frame(axum::extract::ws::Message::Text(
+                                resp.to_string().into(),
+                            ));
+                        });
+                    }
+                }
             }
             SessionMsg::Detach { viewer_id } => {
                 self.viewers.remove(&viewer_id);
@@ -3461,7 +3784,7 @@ impl Session {
                     let honk_vids: Vec<ViewerId> = self
                         .viewers
                         .iter()
-                        .filter_map(|(vid, (_, is_honk))| if *is_honk { Some(*vid) } else { None })
+                        .filter_map(|(vid, info)| info.is_honk_aware.then_some(*vid))
                         .collect();
 
                     for p in pending_list {
@@ -3792,11 +4115,7 @@ impl Session {
                     let viewers: Vec<ViewerId> = self
                         .viewers
                         .iter()
-                        .filter_map(
-                            |(vid, (_, is_honk_aware))| {
-                                if *is_honk_aware { Some(*vid) } else { None }
-                            },
-                        )
+                        .filter_map(|(vid, info)| info.is_honk_aware.then_some(*vid))
                         .collect();
 
                     match &origin {
@@ -3886,6 +4205,7 @@ impl Session {
                 export_used,
                 resume_from,
                 client_prompts,
+                upstream_meta,
             } => {
                 if token != self.rebuild_token
                     || self.state != ActorState::Rebuilding
@@ -3898,8 +4218,15 @@ impl Session {
                     );
                     return;
                 }
-                self.on_rebuilt(frames, keys, export_used, resume_from, client_prompts)
-                    .await;
+                self.on_rebuilt(
+                    frames,
+                    keys,
+                    export_used,
+                    resume_from,
+                    client_prompts,
+                    upstream_meta,
+                )
+                .await;
                 drop(permit);
             }
             SessionMsg::ReplyText {
@@ -3982,6 +4309,7 @@ impl Session {
                 if inf.upstream_id != upstream_id || inf.announced {
                     return;
                 }
+                let prompt_index = inf.prompt_index;
 
                 if is_last {
                     self.ambiguous_window_expired = true;
@@ -3998,7 +4326,7 @@ impl Session {
                 self.ambiguous_export_in_flight = true;
                 tokio::spawn(async move {
                     // Release the export permit before queueing the result on the actor.
-                    let res = hub.export(&sid).await.map(crate::hub::Export::into_value);
+                    let res = export_prompt_lookup(&hub, &sid, prompt_index).await;
                     let _ = self_tx
                         .send(SessionMsg::AmbiguousExportResult {
                             token,
@@ -4026,11 +4354,13 @@ impl Session {
                 }
                 self.ambiguous_export_in_flight = false;
                 match result {
-                    Ok(export_val) => {
-                        let prompts = honk_wire::export::client_prompts(&export_val);
+                    Ok((prompts, total_prompts, base_idx)) => {
                         let n = inf.prompt_index;
                         let expected_text = crate::rpc::extract_user_text(&inf.params);
-                        if prompts.len() > n && prompts[n] == expected_text {
+                        let prompt_at_n = n.checked_sub(base_idx).and_then(|i| prompts.get(i));
+                        if total_prompts > n
+                            && prompt_at_n.map(String::as_str) == Some(&expected_text)
+                        {
                             tracing::info!(
                                 "Session {}: ambiguous prompt {upstream_id} confirmed delivered via export at index {n}",
                                 self.sid
@@ -4185,9 +4515,9 @@ impl Session {
                         "sessionId": self.sid,
                     }
                 });
-                for (tx, is_honk_aware) in self.viewers.values() {
-                    if *is_honk_aware {
-                        let _ = tx.send_frame(axum::extract::ws::Message::Text(
+                for info in self.viewers.values() {
+                    if info.is_honk_aware {
+                        let _ = info.tx.send_frame(axum::extract::ws::Message::Text(
                             evicted_frame.to_string().into(),
                         ));
                     }
@@ -4407,7 +4737,14 @@ impl Session {
     fn attach_live(&mut self, viewer_id: ViewerId, viewer: ViewerTx, is_honk_aware: bool) {
         let was_present = self
             .viewers
-            .insert(viewer_id, (viewer.clone(), is_honk_aware))
+            .insert(
+                viewer_id,
+                ViewerInfo {
+                    tx: viewer.clone(),
+                    is_honk_aware,
+                    tail_blocks: None,
+                },
+            )
             .is_some();
 
         if !was_present {
@@ -4636,13 +4973,7 @@ impl Session {
         let honk_vids: Vec<ViewerId> = self
             .viewers
             .iter()
-            .filter_map(|(vid, (_, is_honk))| {
-                if *is_honk && *vid != viewer_id {
-                    Some(*vid)
-                } else {
-                    None
-                }
-            })
+            .filter_map(|(vid, info)| (info.is_honk_aware && *vid != viewer_id).then_some(*vid))
             .collect();
 
         for vid in honk_vids {
@@ -4676,7 +5007,7 @@ impl Session {
         let honk_vids: Vec<ViewerId> = self
             .viewers
             .iter()
-            .filter_map(|(vid, (_, is_honk))| if *is_honk { Some(*vid) } else { None })
+            .filter_map(|(vid, info)| info.is_honk_aware.then_some(*vid))
             .collect();
 
         for p in pending_list {
@@ -4708,8 +5039,8 @@ impl Session {
         let mut legacy_msg = None;
         let mut to_send = Vec::new();
 
-        for (vid, (_, is_honk_aware)) in &self.viewers {
-            if *is_honk_aware {
+        for (vid, info) in &self.viewers {
+            if info.is_honk_aware {
                 let msg = stamped_msg.get_or_insert_with(|| {
                     axum::extract::ws::Message::Text(stamped_frame.to_string().into())
                 });
@@ -4730,49 +5061,81 @@ impl Session {
     }
 
     async fn fan_out_reset_and_replay(&self) {
-        let head = self.log.head();
-        let reset_frame = json!({
-            "jsonrpc": "2.0",
-            "method": "_honk/reset",
-            "params": {
-                "sessionId": self.sid,
-                "epoch": head.epoch,
-            }
-        });
-        let last_error = self.listed_turn_error_json().await;
-        let replay_done_frame = json!({
-            "jsonrpc": "2.0",
-            "method": "_honk/replay_done",
-            "params": {
-                "sessionId": self.sid,
-                "epoch": head.epoch,
-                "seq": head.seq,
-                "running": self.turn.is_running(),
-                "lastError": last_error,
-            }
-        });
-
-        let mut msgs = Vec::with_capacity(self.log.entries().len() + 2);
-        msgs.push(axum::extract::ws::Message::Text(
-            reset_frame.to_string().into(),
-        ));
-        for entry in self.log.entries() {
-            msgs.push(axum::extract::ws::Message::Text(entry.raw().clone()));
+        if !self.viewers.values().any(|info| info.is_honk_aware) {
+            return;
         }
-        msgs.push(axum::extract::ws::Message::Text(
-            replay_done_frame.to_string().into(),
-        ));
+        let head = self.log.head();
+        let reset_msg = axum::extract::ws::Message::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "_honk/reset",
+                "params": {
+                    "sessionId": self.sid,
+                    "epoch": head.epoch,
+                }
+            })
+            .to_string()
+            .into(),
+        );
+        let last_error = self.listed_turn_error_json().await;
+        let all_entries = self.log.entries();
+        let upstream_meta = self.log.upstream_meta();
+        let mut built: HashMap<Option<usize>, Vec<axum::extract::ws::Message>> = HashMap::new();
 
-        for (tx, is_honk_aware) in self.viewers.values() {
-            if *is_honk_aware {
-                let batch = crate::viewer::ReplayBatch {
-                    session_id: self.sid.clone(),
-                    head: head.clone(),
-                    msgs: msgs.clone(),
-                    done_tx: None,
-                };
-                let _ = tx.send_replay(batch);
+        for info in self.viewers.values() {
+            if !info.is_honk_aware {
+                continue;
             }
+            let key = info.tail_blocks.filter(|&n| n > 0);
+            let msgs = built.entry(key).or_insert_with(|| {
+                let (entries, before_seq) = if let Some(limit) = key {
+                    crate::log::tail_slice_turn_aligned(all_entries, limit)
+                } else {
+                    (all_entries, None)
+                };
+                let mut replay_done_params = json!({
+                    "sessionId": self.sid,
+                    "epoch": head.epoch,
+                    "seq": head.seq,
+                    "running": self.turn.is_running(),
+                    "lastError": last_error,
+                });
+                if key.is_some() || upstream_meta.has_more {
+                    let history = build_history_state(
+                        before_seq,
+                        head.epoch,
+                        upstream_meta,
+                        count_distinct_blocks(entries),
+                    );
+                    if key.is_some() || history.has_more {
+                        replay_done_params["history"] =
+                            serde_json::to_value(&history).unwrap_or(Value::Null);
+                    }
+                }
+                let replay_done_msg = axum::extract::ws::Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "_honk/replay_done",
+                        "params": replay_done_params,
+                    })
+                    .to_string()
+                    .into(),
+                );
+                let mut v = Vec::with_capacity(entries.len() + 2);
+                v.push(reset_msg.clone());
+                for entry in entries {
+                    v.push(axum::extract::ws::Message::Text(entry.raw().clone()));
+                }
+                v.push(replay_done_msg);
+                v
+            });
+            let batch = crate::viewer::ReplayBatch {
+                session_id: self.sid.clone(),
+                head: head.clone(),
+                msgs: msgs.clone(),
+                done_tx: None,
+            };
+            let _ = info.tx.send_replay(batch);
         }
     }
 
@@ -4903,9 +5266,15 @@ impl Session {
     }
 
     async fn rebuild_from_export_sync(&mut self) -> anyhow::Result<Value> {
-        let export_val = self.hub.export(&self.sid).await?;
+        let export_val = self
+            .hub
+            .export_tail(&self.sid, crate::hub::INITIAL_EXPORT_MESSAGES)
+            .await?;
         let export_used = honk_wire::export::export_used_tokens(&export_val);
-        let client_prompts = honk_wire::export::client_prompts(&export_val).len();
+        let upstream_meta = export_val.upstream_meta();
+        let client_prompts = export_val
+            .client_prompt_count()
+            .unwrap_or_else(|| honk_wire::export::client_prompts(&export_val).len());
         let frames = honk_wire::export::to_updates(&export_val, &self.sid);
         let mut keys = HashSet::new();
         for f in &frames {
@@ -4925,6 +5294,7 @@ impl Session {
             export_used,
             self.last_processed_session_id,
             self.last_processed_session_id,
+            upstream_meta,
         )
         .await?;
 
@@ -4950,7 +5320,25 @@ impl Session {
     /// Handles `_honk/undo` requests via goose's soft-delete `trash_turn` endpoint.
     /// Removes the most recent turn (anyone's kickoff message and the agent's response to it).
     async fn handle_undo(&mut self, viewer_id: ViewerId, viewer: ViewerTx, id: Value) {
-        let export_val = match self.hub.export(&self.sid).await {
+        let find_kickoff = |val: &Value| -> Option<String> {
+            val.get("conversation")
+                .and_then(Value::as_array)?
+                .iter()
+                .rev()
+                .find(|m| is_turn_kickoff_export(m))
+                .and_then(|m| {
+                    m.get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+        };
+
+        let export_val = match self
+            .hub
+            .export_tail(&self.sid, crate::hub::INITIAL_EXPORT_MESSAGES)
+            .await
+        {
             Ok(v) => v,
             Err(e) => {
                 let err =
@@ -4960,33 +5348,35 @@ impl Session {
             }
         };
 
-        let conversation = match export_val.get("conversation").and_then(Value::as_array) {
-            Some(c) => c,
-            None => {
-                let err = crate::rpc::error(id, -32002, "nothing to undo", None);
-                self.send_to_viewer_or_fallback(viewer_id, &viewer, err);
-                return;
-            }
-        };
+        let mut target = find_kickoff(&export_val);
+        let has_more = export_val.has_more();
+        // Release the export concurrency permit before any fallback export or
+        // rebuild_from_export_sync (which acquires its own permit).
+        drop(export_val);
 
-        let Some(target) = conversation
-            .iter()
-            .rev()
-            .find(|m| is_turn_kickoff_export(m))
-            .and_then(|m| {
-                m.get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-            })
-        else {
+        if target.is_none() && has_more {
+            let full_val = match self.hub.export(&self.sid).await {
+                Ok(v) => v,
+                Err(e) => {
+                    let err = crate::rpc::error(
+                        id,
+                        -32002,
+                        format!("failed to export session: {e:#}"),
+                        None,
+                    );
+                    self.send_to_viewer_or_fallback(viewer_id, &viewer, err);
+                    return;
+                }
+            };
+            target = find_kickoff(&full_val);
+            drop(full_val);
+        }
+
+        let Some(target) = target else {
             let err = crate::rpc::error(id, -32002, "nothing to undo", None);
             self.send_to_viewer_or_fallback(viewer_id, &viewer, err);
             return;
         };
-        // Release the export concurrency permit before calling rebuild_from_export_sync
-        // (which acquires its own permit).
-        drop(export_val);
 
         let trash_res = self
             .call_trash_rpc_with_retry(
@@ -5101,7 +5491,7 @@ impl Session {
         // Guard against messages that reached goose outside honkd: if the conversation
         // tail has changed since the last /undo or /redo, end the /redo chain.
         if let Some(expected) = expected_tail {
-            let export_val = match self.hub.export(&self.sid).await {
+            let export_val = match self.hub.export_tail(&self.sid, 5).await {
                 Ok(v) => v,
                 Err(e) => {
                     let err = crate::rpc::error(
@@ -5579,6 +5969,7 @@ mod tests {
             None,
             None,
             None,
+            crate::log::UpstreamPageMeta::default(),
         )
         .await
         .unwrap();
@@ -5667,6 +6058,7 @@ mod tests {
             Some(175),
             None,
             None,
+            crate::log::UpstreamPageMeta::default(),
         )
         .await
         .unwrap();
@@ -5694,6 +6086,7 @@ mod tests {
             Some(175),
             None,
             None,
+            crate::log::UpstreamPageMeta::default(),
         )
         .await
         .unwrap();
@@ -7998,6 +8391,7 @@ mod tests {
             None,
             None,
             None,
+            crate::log::UpstreamPageMeta::default(),
         )
         .await
         .unwrap();

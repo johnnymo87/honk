@@ -1236,3 +1236,229 @@ async fn test_session_extensions_crud_and_failures() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_paged_export_capability_and_pagination() -> anyhow::Result<()> {
+    let fake = FakeGoose::start().await;
+    fake.set_conversation_trash_version(Some(1));
+    fake.set_paged_export_version(Some(1));
+
+    let mut up = Upstream::initialize(
+        &fake.url(),
+        fake.secret().to_string(),
+        honk_upstream::Recorder::disabled(),
+    )
+    .await?;
+
+    let init_res = up.init_result().expect("init_result present");
+    let init_result = &init_res["result"];
+    assert_eq!(
+        init_result.pointer("/agentCapabilities/_meta/goose/pagedExport"),
+        Some(&json!(1))
+    );
+    assert_eq!(
+        init_result.pointer("/agentCapabilities/_meta/goose/conversationTrash"),
+        Some(&json!(1))
+    );
+    assert_eq!(
+        init_result.pointer("/_meta/goose/pagedExport"),
+        Some(&json!(1))
+    );
+
+    up.subscribe(None).await?;
+    let new_res = up
+        .call(
+            "session/new",
+            json!({"cwd": "/tmp"}),
+            None,
+            Duration::from_secs(5),
+        )
+        .await?;
+    let sid = new_res["sessionId"].as_str().unwrap().to_string();
+    up.subscribe(Some(&sid)).await?;
+
+    let conversation = vec![
+        json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "p1"}],
+            "metadata": {"userVisible": true}
+        }),
+        json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "a1"}]
+        }),
+        json!({
+            "role": "user",
+            "content": [{"type": "toolResponse", "id": "t1", "toolResult": {"status": "success", "value": "ok"}}],
+            "metadata": {"userVisible": true}
+        }),
+        json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "a2"}]
+        }),
+        json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "p2"}],
+            "metadata": {"userVisible": true}
+        }),
+        json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "steer"}],
+            "metadata": {"userVisible": true, "steer": true}
+        }),
+        json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "p3"}],
+            "metadata": {"userVisible": true}
+        }),
+    ];
+    let full_export = json!({
+        "id": sid,
+        "conversation": conversation.clone(),
+    });
+    let expected_prompt_count = honk_wire::export::client_prompts(&full_export).len();
+    assert_eq!(expected_prompt_count, 3);
+    fake.set_export_data(&sid, full_export.clone());
+
+    // No limit -> legacy full-export response shape unchanged.
+    let full_res = up
+        .call(
+            "_goose/unstable/session/export",
+            json!({"sessionId": sid}),
+            Some(&sid),
+            Duration::from_secs(5),
+        )
+        .await?;
+    assert!(full_res.get("hasMore").is_none());
+    assert!(full_res.get("nextBefore").is_none());
+    assert!(full_res.get("totalMessages").is_none());
+    assert!(full_res.get("clientPromptCount").is_none());
+    let full_parsed: serde_json::Value = serde_json::from_str(full_res["data"].as_str().unwrap())?;
+    assert_eq!(full_parsed["conversation"], full_export["conversation"]);
+
+    // Tail fetch (limit: 3, no before)
+    let page1 = up
+        .call(
+            "_goose/unstable/session/export",
+            json!({"sessionId": sid, "limit": 3}),
+            Some(&sid),
+            Duration::from_secs(5),
+        )
+        .await?;
+    assert_eq!(page1["hasMore"], json!(true));
+    assert_eq!(page1["nextBefore"], json!("4"));
+    assert_eq!(page1["totalMessages"], json!(7));
+    assert_eq!(page1["clientPromptCount"], json!(expected_prompt_count));
+    let p1_val: serde_json::Value = serde_json::from_str(page1["data"].as_str().unwrap())?;
+    assert_eq!(p1_val["conversation"], json!(&conversation[4..7]));
+
+    // Walk older pages with `before` until hasMore == false
+    let mut pages = vec![p1_val["conversation"].as_array().unwrap().clone()];
+    let mut cursor = page1["nextBefore"].as_str().unwrap().to_string();
+    loop {
+        let page = up
+            .call(
+                "_goose/unstable/session/export",
+                json!({"sessionId": sid, "limit": 3, "before": cursor}),
+                Some(&sid),
+                Duration::from_secs(5),
+            )
+            .await?;
+        assert!(page.get("clientPromptCount").is_none());
+        assert_eq!(page["totalMessages"], json!(7));
+        let p_val: serde_json::Value = serde_json::from_str(page["data"].as_str().unwrap())?;
+        pages.push(p_val["conversation"].as_array().unwrap().clone());
+        if page["hasMore"].as_bool().unwrap() {
+            cursor = page["nextBefore"].as_str().unwrap().to_string();
+        } else {
+            assert!(page.get("nextBefore").is_none());
+            break;
+        }
+    }
+
+    assert_eq!(pages.len(), 3);
+    pages.reverse();
+    let reconstructed: Vec<serde_json::Value> = pages.into_iter().flatten().collect();
+    assert_eq!(reconstructed, conversation);
+
+    // Verify export_requests recorded all 4 calls.
+    let reqs = fake.export_requests();
+    assert_eq!(reqs.len(), 4);
+    assert!(reqs[0].get("limit").is_none());
+    assert_eq!(reqs[1]["limit"], json!(3));
+    assert!(reqs[1].get("before").is_none());
+    assert_eq!(reqs[2]["before"], json!("4"));
+    assert_eq!(reqs[3]["before"], json!("1"));
+
+    // Invalid `before` cursors return -32602.
+    for bad_before in [json!("not-a-number"), json!("8"), json!(2)] {
+        let (_, frame) = up
+            .call_full(
+                "_goose/unstable/session/export",
+                json!({"sessionId": sid, "limit": 3, "before": bad_before}),
+                Some(&sid),
+                Duration::from_secs(5),
+            )
+            .await?;
+        assert_eq!(frame["error"]["code"], json!(-32602));
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_paged_export_disabled_ignores_limit() -> anyhow::Result<()> {
+    let fake = FakeGoose::start().await;
+
+    let mut up = Upstream::initialize(
+        &fake.url(),
+        fake.secret().to_string(),
+        honk_upstream::Recorder::disabled(),
+    )
+    .await?;
+
+    let init_res = up.init_result().expect("init_result present");
+    let init_result = &init_res["result"];
+    assert!(
+        init_result
+            .pointer("/agentCapabilities/_meta/goose/pagedExport")
+            .is_none()
+    );
+    assert!(init_result.pointer("/_meta/goose/pagedExport").is_none());
+
+    up.subscribe(None).await?;
+    let new_res = up
+        .call(
+            "session/new",
+            json!({"cwd": "/tmp"}),
+            None,
+            Duration::from_secs(5),
+        )
+        .await?;
+    let sid = new_res["sessionId"].as_str().unwrap().to_string();
+    up.subscribe(Some(&sid)).await?;
+
+    let conversation = vec![
+        json!({"role": "user", "content": [{"type": "text", "text": "one"}]}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "two"}]}),
+        json!({"role": "user", "content": [{"type": "text", "text": "three"}]}),
+    ];
+    fake.set_export_data(&sid, json!({"conversation": conversation.clone()}));
+
+    let res = up
+        .call(
+            "_goose/unstable/session/export",
+            json!({"sessionId": sid, "limit": 1}),
+            Some(&sid),
+            Duration::from_secs(5),
+        )
+        .await?;
+    assert!(res.get("hasMore").is_none());
+    assert!(res.get("nextBefore").is_none());
+    assert!(res.get("totalMessages").is_none());
+    assert!(res.get("clientPromptCount").is_none());
+    let parsed: serde_json::Value = serde_json::from_str(res["data"].as_str().unwrap())?;
+    assert_eq!(parsed["conversation"], json!(conversation));
+
+    Ok(())
+}

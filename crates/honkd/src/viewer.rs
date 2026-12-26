@@ -856,7 +856,9 @@ pub async fn viewer_loop(socket: WebSocket, hub: Arc<Hub>) {
                         },
                     };
 
-                    let after = honk_wire::honk_meta(&params).after;
+                    let meta = honk_wire::honk_meta(&params);
+                    let after = meta.after;
+                    let tail_blocks = meta.tail_blocks;
                     let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
                     let mut tx = tx;
                     if tx
@@ -864,6 +866,7 @@ pub async fn viewer_loop(socket: WebSocket, hub: Arc<Hub>) {
                             viewer_id: viewer.id,
                             viewer: viewer.tx.clone(),
                             after: after.clone(),
+                            tail_blocks,
                             load_id: id.clone(),
                             reply: reply_tx,
                         })
@@ -879,6 +882,7 @@ pub async fn viewer_loop(socket: WebSocket, hub: Arc<Hub>) {
                                         viewer_id: viewer.id,
                                         viewer: viewer.tx.clone(),
                                         after,
+                                        tail_blocks,
                                         load_id: id.clone(),
                                         reply: reply_tx2,
                                     })
@@ -1449,6 +1453,55 @@ pub async fn viewer_loop(socket: WebSocket, hub: Arc<Hub>) {
                         if !viewer.tx.send_frame(Message::Text(resp.to_string().into())) {
                             break;
                         }
+                    }
+                    continue;
+                } else if method == Some(honk_wire::method::HISTORY_PAGE) {
+                    let req = match serde_json::from_value::<honk_wire::HistoryPageReq>(params) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let err_resp = crate::rpc::error(
+                                id,
+                                -32602,
+                                format!("invalid _honk/history/page params: {e}"),
+                                None,
+                            );
+                            if !viewer
+                                .tx
+                                .send_frame(Message::Text(err_resp.to_string().into()))
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    if req.session_id.is_empty() || req.before.is_empty() {
+                        let err_resp = crate::rpc::error(
+                            id,
+                            -32602,
+                            "sessionId and before must be non-empty in _honk/history/page",
+                            None,
+                        );
+                        if !viewer
+                            .tx
+                            .send_frame(Message::Text(err_resp.to_string().into()))
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    let limit_blocks = req.limit_blocks.unwrap_or(200).clamp(1, 2000);
+                    if !dispatch_session_msg(&hub, &mut viewer, &req.session_id, &id, |v| {
+                        crate::session::SessionMsg::HistoryPage {
+                            viewer_id: v.id,
+                            viewer: v.tx.clone(),
+                            id: id.clone(),
+                            before: req.before.clone(),
+                            limit_blocks,
+                        }
+                    })
+                    .await
+                    {
+                        break;
                     }
                     continue;
                 } else if method == Some("_honk/model/list") {

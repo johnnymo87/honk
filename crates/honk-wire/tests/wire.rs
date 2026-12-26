@@ -1270,3 +1270,152 @@ fn export_to_updates_preserves_steer_flag() {
     assert!(!honk_wire::is_steer_update(&updates[0]["params"]["update"]));
     assert!(honk_wire::is_steer_update(&updates[1]["params"]["update"]));
 }
+
+#[test]
+fn test_history_paging_constants_and_honk_meta_tail_blocks() {
+    use honk_wire::{FEATURE_HISTORY_PAGING, HonkMeta, honk_meta, method};
+
+    assert_eq!(FEATURE_HISTORY_PAGING, "history_paging");
+    assert_eq!(method::HISTORY_PAGE, "_honk/history/page");
+
+    let empty: HonkMeta = serde_json::from_str("{}").unwrap();
+    assert_eq!(empty.tail_blocks, None);
+
+    let params_without = serde_json::json!({
+        "_meta": {
+            "honk": {
+                "client_req_id": "crid-1"
+            }
+        }
+    });
+    assert_eq!(honk_meta(&params_without).tail_blocks, None);
+
+    let params_with = serde_json::json!({
+        "_meta": {
+            "honk": {
+                "client_req_id": "crid-2",
+                "tail_blocks": 40
+            }
+        }
+    });
+    assert_eq!(honk_meta(&params_with).tail_blocks, Some(40));
+}
+
+#[test]
+fn test_history_paging_wire_round_trips() {
+    use honk_wire::{HistoryPageReply, HistoryPageReq, HistoryState};
+
+    // HistoryState with all fields
+    let state_full = HistoryState {
+        has_more: true,
+        before: Some("tok_123".into()),
+        loaded_blocks: Some(40),
+    };
+    let val = serde_json::to_value(&state_full).unwrap();
+    assert_eq!(
+        val,
+        serde_json::json!({
+            "hasMore": true,
+            "before": "tok_123",
+            "loadedBlocks": 40
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<HistoryState>(val).unwrap(),
+        state_full
+    );
+
+    // HistoryState with optional fields omitted
+    let state_min = HistoryState {
+        has_more: false,
+        before: None,
+        loaded_blocks: None,
+    };
+    let val = serde_json::to_value(&state_min).unwrap();
+    assert_eq!(val, serde_json::json!({ "hasMore": false }));
+    assert_eq!(
+        serde_json::from_value::<HistoryState>(val).unwrap(),
+        state_min
+    );
+
+    // HistoryPageReq round-trip and default limitBlocks
+    let req_full = HistoryPageReq {
+        session_id: "ses_1".into(),
+        before: "tok_1".into(),
+        limit_blocks: Some(25),
+    };
+    let val = serde_json::to_value(&req_full).unwrap();
+    assert_eq!(
+        val,
+        serde_json::json!({
+            "sessionId": "ses_1",
+            "before": "tok_1",
+            "limitBlocks": 25
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<HistoryPageReq>(val).unwrap(),
+        req_full
+    );
+
+    let req_default: HistoryPageReq = serde_json::from_value(serde_json::json!({
+        "sessionId": "ses_2",
+        "before": "tok_2"
+    }))
+    .unwrap();
+    assert_eq!(
+        req_default,
+        HistoryPageReq {
+            session_id: "ses_2".into(),
+            before: "tok_2".into(),
+            limit_blocks: None,
+        }
+    );
+
+    // HistoryPageReply with all fields
+    let reply_full = HistoryPageReply {
+        frames: vec![serde_json::json!({"method": "session/update"})],
+        has_more: true,
+        next_before: Some("tok_0".into()),
+        stale: true,
+    };
+    let val = serde_json::to_value(&reply_full).unwrap();
+    assert_eq!(
+        val,
+        serde_json::json!({
+            "frames": [{"method": "session/update"}],
+            "hasMore": true,
+            "nextBefore": "tok_0",
+            "stale": true
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<HistoryPageReply>(val).unwrap(),
+        reply_full
+    );
+
+    // HistoryPageReply defaults (stale: false, nextBefore omitted)
+    let reply_min = HistoryPageReply {
+        frames: vec![],
+        has_more: false,
+        next_before: None,
+        stale: false,
+    };
+    let val = serde_json::to_value(&reply_min).unwrap();
+    assert_eq!(
+        val,
+        serde_json::json!({
+            "frames": [],
+            "hasMore": false,
+            "stale": false
+        })
+    );
+    let reply_default: HistoryPageReply = serde_json::from_value(serde_json::json!({
+        "frames": [],
+        "hasMore": false
+    }))
+    .unwrap();
+    assert_eq!(reply_default, reply_min);
+    assert!(!reply_default.stale);
+    assert_eq!(reply_default.next_before, None);
+}

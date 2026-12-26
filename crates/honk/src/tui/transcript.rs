@@ -177,6 +177,103 @@ impl Transcript {
         }
     }
 
+    /// Prepend older `session/update` frames ahead of existing blocks, skipping any
+    /// block keys already present (except backfilling missing metadata on split
+    /// `BlockKind::Tool` blocks). Rebuilds `block_indices` and invalidates prefix sums
+    /// while preserving existing `layout_cache` entries (keyed by `BlockKey`).
+    /// Returns the number of newly prepended blocks.
+    pub fn prepend_frames(&mut self, frames: &[Value]) -> usize {
+        let mut tmp = Transcript::new();
+        tmp.color = self.color;
+        tmp.thoughts_expanded = self.thoughts_expanded;
+        tmp.tools_expanded = self.tools_expanded;
+        tmp.json_expanded = self.json_expanded;
+
+        for frame in frames {
+            if frame.get("method").and_then(Value::as_str) == Some("session/update") {
+                tmp.apply_frame(frame);
+            }
+        }
+
+        let mut older_blocks = Vec::new();
+        let mut merged_existing = false;
+        for b in tmp.blocks {
+            if let Some(&existing_idx) = self.block_indices.get(&b.key) {
+                if b.kind == BlockKind::Tool
+                    && self.blocks[existing_idx].kind == BlockKind::Tool
+                    && merge_older_tool_metadata(&mut self.blocks[existing_idx], b)
+                {
+                    merged_existing = true;
+                }
+                continue;
+            }
+            older_blocks.push(b);
+        }
+
+        if older_blocks.is_empty() {
+            if merged_existing {
+                self.cached_prefix_sums = None;
+            }
+            return 0;
+        }
+
+        let added = older_blocks.len();
+        older_blocks.append(&mut self.blocks);
+        self.blocks = older_blocks;
+        if added < self.blocks.len() {
+            self.blocks[added].revision += 1;
+        }
+
+        self.block_indices.clear();
+        for (idx, b) in self.blocks.iter().enumerate() {
+            self.block_indices.insert(b.key.clone(), idx);
+        }
+        self.cached_prefix_sums = None;
+        added
+    }
+
+    /// Render markdown for `older_frames` (deduplicated against currently loaded blocks,
+    /// merging split `BlockKind::Tool` metadata into the loaded half) concatenated before
+    /// `self.to_markdown()`, without mutating `self`.
+    pub fn to_markdown_with_older(&self, older_frames: &[Value]) -> String {
+        if older_frames.is_empty() {
+            return self.to_markdown();
+        }
+        let mut tmp = Transcript::new();
+        tmp.color = self.color;
+        tmp.thoughts_expanded = self.thoughts_expanded;
+        tmp.tools_expanded = self.tools_expanded;
+        tmp.json_expanded = self.json_expanded;
+        for frame in older_frames {
+            if frame.get("method").and_then(Value::as_str) == Some("session/update") {
+                tmp.apply_frame(frame);
+            }
+        }
+        let mut current_blocks: Option<Vec<Block>> = None;
+        let mut older_blocks = Vec::new();
+        for b in tmp.blocks {
+            if let Some(&existing_idx) = self.block_indices.get(&b.key) {
+                if b.kind == BlockKind::Tool && self.blocks[existing_idx].kind == BlockKind::Tool {
+                    let blocks = current_blocks.get_or_insert_with(|| self.blocks.clone());
+                    merge_older_tool_metadata(&mut blocks[existing_idx], b);
+                }
+                continue;
+            }
+            older_blocks.push(b);
+        }
+        tmp.blocks = older_blocks;
+        let older_md = tmp.to_markdown();
+        let current_md = match current_blocks {
+            Some(blocks) => render_blocks_markdown(&blocks),
+            None => self.to_markdown(),
+        };
+        match (older_md.is_empty(), current_md.is_empty()) {
+            (true, _) => current_md,
+            (false, true) => older_md,
+            (false, false) => format!("{older_md}{current_md}"),
+        }
+    }
+
     fn apply_session_update(&mut self, frame: &Value) {
         let Some(u) = frame.pointer("/params/update") else {
             return;
@@ -651,68 +748,7 @@ impl Transcript {
     }
 
     pub fn to_markdown(&self) -> String {
-        let mut out = String::new();
-        for (i, b) in self.blocks.iter().enumerate() {
-            match b.kind {
-                BlockKind::User => {
-                    let is_dup = i > 0
-                        && self.blocks[i - 1].kind == BlockKind::User
-                        && self.blocks[i - 1].text == b.text;
-                    if is_dup {
-                        continue;
-                    }
-                    let mut count = 1;
-                    while i + count < self.blocks.len()
-                        && self.blocks[i + count].kind == BlockKind::User
-                        && self.blocks[i + count].text == b.text
-                    {
-                        count += 1;
-                    }
-                    if count > 1 {
-                        out.push_str(&format!("## User (×{count})\n\n"));
-                    } else {
-                        out.push_str("## User\n\n");
-                    }
-                    out.push_str(&b.text);
-                    if !b.text.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    out.push('\n');
-                }
-                BlockKind::Assistant => {
-                    out.push_str("## Assistant\n\n");
-                    out.push_str(&b.text);
-                    if !b.text.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    out.push('\n');
-                }
-                BlockKind::Thought => {
-                    out.push_str("> Thought:\n");
-                    for l in b.text.lines() {
-                        out.push_str(&format!("> {}\n", l));
-                    }
-                    out.push('\n');
-                }
-                BlockKind::Tool => {
-                    out.push_str(&format!("### Tool: {} ({})\n\n", b.title, b.status));
-                    if !b.input_text.is_empty() {
-                        out.push_str("**Input:**\n```\n");
-                        out.push_str(&b.input_text);
-                        out.push_str("\n```\n\n");
-                    }
-                    if !b.output_text.is_empty() {
-                        out.push_str("**Output:**\n```\n");
-                        out.push_str(&b.output_text);
-                        out.push_str("\n```\n\n");
-                    }
-                }
-                BlockKind::Notice => {
-                    out.push_str(&format!("> [honk] {}\n\n", b.text));
-                }
-            }
-        }
-        out
+        render_blocks_markdown(&self.blocks)
     }
 
     pub fn last_assistant_text(&self) -> Option<&str> {
@@ -1461,6 +1497,94 @@ fn wrap_line_with_indent_and_links(
     }
 
     result
+}
+
+fn merge_older_tool_metadata(existing: &mut Block, older: Block) -> bool {
+    let mut changed = false;
+    if existing.title.is_empty() && !older.title.is_empty() {
+        existing.title = older.title;
+        changed = true;
+    }
+    if existing.input_text.is_empty() && !older.input_text.is_empty() {
+        existing.input_text = older.input_text;
+        changed = true;
+    }
+    if existing.tool_kind.is_none() && older.tool_kind.is_some() {
+        existing.tool_kind = older.tool_kind;
+        changed = true;
+    }
+    if existing.created.is_none() && older.created.is_some() {
+        existing.created = older.created;
+        changed = true;
+    }
+    if changed {
+        existing.revision += 1;
+    }
+    changed
+}
+
+fn render_blocks_markdown(blocks: &[Block]) -> String {
+    let mut out = String::new();
+    for (i, b) in blocks.iter().enumerate() {
+        match b.kind {
+            BlockKind::User => {
+                let is_dup =
+                    i > 0 && blocks[i - 1].kind == BlockKind::User && blocks[i - 1].text == b.text;
+                if is_dup {
+                    continue;
+                }
+                let mut count = 1;
+                while i + count < blocks.len()
+                    && blocks[i + count].kind == BlockKind::User
+                    && blocks[i + count].text == b.text
+                {
+                    count += 1;
+                }
+                if count > 1 {
+                    out.push_str(&format!("## User (×{count})\n\n"));
+                } else {
+                    out.push_str("## User\n\n");
+                }
+                out.push_str(&b.text);
+                if !b.text.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+            BlockKind::Assistant => {
+                out.push_str("## Assistant\n\n");
+                out.push_str(&b.text);
+                if !b.text.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+            BlockKind::Thought => {
+                out.push_str("> Thought:\n");
+                for l in b.text.lines() {
+                    out.push_str(&format!("> {}\n", l));
+                }
+                out.push('\n');
+            }
+            BlockKind::Tool => {
+                out.push_str(&format!("### Tool: {} ({})\n\n", b.title, b.status));
+                if !b.input_text.is_empty() {
+                    out.push_str("**Input:**\n```\n");
+                    out.push_str(&b.input_text);
+                    out.push_str("\n```\n\n");
+                }
+                if !b.output_text.is_empty() {
+                    out.push_str("**Output:**\n```\n");
+                    out.push_str(&b.output_text);
+                    out.push_str("\n```\n\n");
+                }
+            }
+            BlockKind::Notice => {
+                out.push_str(&format!("> [honk] {}\n\n", b.text));
+            }
+        }
+    }
+    out
 }
 
 fn needs_separator(prev_kind: BlockKind, curr_kind: BlockKind) -> bool {
@@ -2996,6 +3120,42 @@ impl Viewport {
         if !transcript.block_indices.contains_key(&self.anchor.0) && !transcript.blocks.is_empty() {
             self.anchor = (transcript.blocks[0].key.clone(), 0);
         }
+    }
+
+    /// Notify the viewport that `added_count` older blocks were prepended.
+    /// Because `Viewport::anchor` is keyed by `BlockKey` (not numeric index), the
+    /// visual scroll position is naturally preserved once `Transcript::block_indices`
+    /// is rebuilt.
+    pub fn on_blocks_prepended(&mut self, _added_count: usize) {}
+
+    /// Returns true if the loaded transcript starts at the top row of the viewport:
+    /// either `follow == false` anchored at the first non-empty block row 0, or
+    /// `follow == true` with all loaded blocks fitting within `height` lines.
+    pub fn is_at_top(&self, transcript: &mut Transcript, width: u16, height: usize) -> bool {
+        if transcript.blocks.is_empty() {
+            return true;
+        }
+        if self.follow {
+            return !Self::has_more_than_height_from(transcript, width, height, 0, 0);
+        }
+        if self.anchor.1 != 0 {
+            return false;
+        }
+        let Some(&idx) = transcript.block_indices.get(&self.anchor.0) else {
+            return true;
+        };
+        for j in 0..idx {
+            if transcript.block_height(j, width) > 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns true if all loaded blocks in `transcript` fit within `height` lines.
+    pub fn fits_in_viewport(&self, transcript: &mut Transcript, width: u16, height: usize) -> bool {
+        transcript.blocks.is_empty()
+            || !Self::has_more_than_height_from(transcript, width, height, 0, 0)
     }
 }
 
@@ -5027,5 +5187,216 @@ mod tests {
                 height,
             );
         }
+    }
+
+    #[test]
+    fn test_prepend_frames_preserves_order_dedups_and_rebuilds_indices() {
+        let mut t = Transcript::new();
+        t.apply_frame(&make_chunk_frame("user_message_chunk", "u2", "tail user"));
+        t.apply_frame(&make_chunk_frame(
+            "agent_message_chunk",
+            "a2",
+            "tail assistant",
+        ));
+
+        let older = vec![
+            make_chunk_frame("user_message_chunk", "u1", "older user"),
+            make_chunk_frame("agent_message_chunk", "a1", "older assistant"),
+            // Duplicate of already-loaded block u2: must be skipped.
+            make_chunk_frame("user_message_chunk", "u2", "duplicate tail user"),
+        ];
+
+        let added = t.prepend_frames(&older);
+        assert_eq!(added, 2);
+
+        let keys: Vec<BlockKey> = t.blocks.iter().map(|b| b.key.clone()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                BlockKey::User("u1".into()),
+                BlockKey::Text("a1".into()),
+                BlockKey::User("u2".into()),
+                BlockKey::Text("a2".into()),
+            ]
+        );
+        for (idx, k) in keys.iter().enumerate() {
+            assert_eq!(t.block_indices.get(k), Some(&idx));
+        }
+        // Tail block text must not be overwritten by duplicate frame.
+        assert_eq!(t.blocks[2].text, "tail user");
+
+        // Prepending the same frames again is a no-op.
+        assert_eq!(t.prepend_frames(&older), 0);
+    }
+
+    #[test]
+    fn test_viewport_on_blocks_prepended_preserves_scroll_anchor() {
+        let mut t = Transcript::new();
+        for i in 10..15 {
+            t.apply_frame(&make_chunk_frame(
+                "agent_message_chunk",
+                &format!("a{i}"),
+                &format!("line {i}"),
+            ));
+        }
+        let mut vp = Viewport::new();
+        vp.top(&mut t, 80, 3);
+        assert!(!vp.follow);
+        assert_eq!(vp.anchor, (BlockKey::Text("a10".into()), 0));
+        assert!(vp.is_at_top(&mut t, 80, 3));
+
+        let before_lines: Vec<String> = vp
+            .visible_lines(&mut t, 80, 3)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect();
+
+        let older: Vec<Value> = (0..10)
+            .map(|i| {
+                make_chunk_frame(
+                    "agent_message_chunk",
+                    &format!("a{i}"),
+                    &format!("line {i}"),
+                )
+            })
+            .collect();
+        let added = t.prepend_frames(&older);
+        assert_eq!(added, 10);
+        vp.on_blocks_prepended(added);
+
+        // Scroll anchor stays on a10 (now index 10); viewport does not jump.
+        assert_eq!(vp.anchor, (BlockKey::Text("a10".into()), 0));
+        assert_eq!(
+            t.block_indices.get(&BlockKey::Text("a10".into())),
+            Some(&10)
+        );
+        assert!(!vp.is_at_top(&mut t, 80, 3));
+        let after_lines: Vec<String> = vp
+            .visible_lines(&mut t, 80, 3)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(after_lines, before_lines);
+
+        // Jump to top now shows the oldest block.
+        vp.top(&mut t, 80, 3);
+        assert_eq!(vp.anchor, (BlockKey::Text("a0".into()), 0));
+        assert!(vp.is_at_top(&mut t, 80, 3));
+    }
+
+    #[test]
+    fn test_to_markdown_with_older_does_not_mutate_transcript() {
+        let mut t = Transcript::new();
+        t.apply_frame(&make_chunk_frame("user_message_chunk", "u2", "new q"));
+        t.apply_frame(&make_chunk_frame("agent_message_chunk", "a2", "new a"));
+
+        let older = vec![
+            make_chunk_frame("user_message_chunk", "u1", "old q"),
+            make_chunk_frame("agent_message_chunk", "a1", "old a"),
+            make_chunk_frame("user_message_chunk", "u2", "dup q"),
+        ];
+        let md = t.to_markdown_with_older(&older);
+        assert_eq!(t.blocks.len(), 2, "must not mutate loaded transcript");
+        let old_pos = md.find("old q").unwrap();
+        let new_pos = md.find("new q").unwrap();
+        assert!(old_pos < new_pos);
+        assert!(!md.contains("dup q"));
+    }
+
+    #[test]
+    fn test_split_tool_call_merges_on_prepend_and_to_markdown_with_older() {
+        let older_call = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-split",
+                    "title": "shell",
+                    "rawInput": {"command": "echo hi"},
+                    "_meta": {"goose": {"created": 1700000123}}
+                }
+            }
+        });
+        let tail_update = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-split",
+                    "status": "completed",
+                    "content": [{"type": "content", "content": {"type": "text", "text": "hi"}}]
+                }
+            }
+        });
+
+        let mut t = Transcript::new();
+        t.apply_frame(&tail_update);
+        assert_eq!(t.blocks.len(), 1);
+        assert!(t.blocks[0].title.is_empty());
+        assert!(t.blocks[0].input_text.is_empty());
+        assert_eq!(t.blocks[0].created, None);
+        let rev_before = t.blocks[0].revision;
+
+        // to_markdown_with_older must merge metadata without mutating `self`.
+        let md = t.to_markdown_with_older(std::slice::from_ref(&older_call));
+        assert!(
+            md.contains("shell"),
+            "expected tool title in markdown:\n{md}"
+        );
+        assert!(md.contains("echo hi"), "expected input in markdown:\n{md}");
+        assert!(
+            md.contains("completed"),
+            "expected status in markdown:\n{md}"
+        );
+        assert!(md.contains("hi"), "expected output in markdown:\n{md}");
+        assert_eq!(md.matches("### Tool:").count(), 1);
+        assert!(t.blocks[0].title.is_empty(), "must not mutate transcript");
+
+        // prepend_frames merges metadata into existing tool block and bumps revision.
+        let added = t.prepend_frames(std::slice::from_ref(&older_call));
+        assert_eq!(added, 0);
+        assert_eq!(t.blocks.len(), 1);
+        assert!(t.blocks[0].title.starts_with("shell"));
+        assert!(t.blocks[0].input_text.contains("echo hi"));
+        assert_eq!(t.blocks[0].created, Some(1700000123));
+        assert!(t.blocks[0].revision > rev_before);
+
+        // tool_kind backfill works via merge_older_tool_metadata as well.
+        let mut existing = t.blocks[0].clone();
+        existing.tool_kind = None;
+        let mut older_blk = existing.clone();
+        older_blk.tool_kind = Some("execute".into());
+        assert!(merge_older_tool_metadata(&mut existing, older_blk));
+        assert_eq!(existing.tool_kind.as_deref(), Some("execute"));
+    }
+
+    #[test]
+    fn test_prepend_frames_bumps_old_first_block_revision_for_separator() {
+        let mut t = Transcript::new();
+        t.apply_frame(&make_chunk_frame("agent_message_chunk", "a2", "tail reply"));
+        // Prime layout cache while a2 is at index 0 (no leading separator).
+        let (lines_before, _) = t.render_block_with_links(0, 80);
+        assert!(
+            !lines_before[0].to_string().is_empty(),
+            "block at index 0 should have no leading separator"
+        );
+        let rev_before = t.blocks[0].revision;
+
+        let older = vec![make_chunk_frame("user_message_chunk", "u1", "older prompt")];
+        let added = t.prepend_frames(&older);
+        assert_eq!(added, 1);
+        assert!(
+            t.blocks[1].revision > rev_before,
+            "old first block revision must bump on prepend"
+        );
+
+        let (lines_after, _) = t.render_block_with_links(1, 80);
+        assert!(
+            lines_after[0].to_string().is_empty(),
+            "old first block must re-render with leading separator line, got {:?}",
+            lines_after
+        );
     }
 }

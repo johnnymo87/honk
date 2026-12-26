@@ -34,12 +34,14 @@ struct Line<'a> {
     frame: Option<&'a RawValue>,
 }
 
-/// The blocks of the log at `path`, read line by line (the file is never held whole).
-/// The first line is the log header; a torn last line (a write in progress) is skipped.
-pub fn read(path: &Path) -> std::io::Result<Vec<Block>> {
+/// The blocks and upstream paging metadata of the log at `path`, read line by line
+/// (the file is never held whole). The first line is the log header; a torn last line
+/// (a write in progress) is skipped.
+pub fn read_with_meta(path: &Path) -> std::io::Result<(Vec<Block>, crate::log::UpstreamPageMeta)> {
     let file = std::fs::File::open(path)?;
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
     let mut blocks = Builder::default();
+    let mut meta = crate::log::UpstreamPageMeta::default();
     let mut line = String::new();
     let mut first = true;
     loop {
@@ -47,7 +49,13 @@ pub fn read(path: &Path) -> std::io::Result<Vec<Block>> {
         if reader.read_line(&mut line)? == 0 {
             break;
         }
-        if std::mem::take(&mut first) || !line.ends_with('\n') {
+        if std::mem::take(&mut first) {
+            if let Ok(parsed) = serde_json::from_str::<crate::log::UpstreamPageMeta>(&line) {
+                meta = parsed;
+            }
+            continue;
+        }
+        if !line.ends_with('\n') {
             continue;
         }
         // Most lines are tool calls, thoughts and run state: skip them without parsing.
@@ -61,7 +69,22 @@ pub fn read(path: &Path) -> std::io::Result<Vec<Block>> {
             blocks.apply(&frame);
         }
     }
-    Ok(blocks.finish())
+    Ok((blocks.finish(), meta))
+}
+
+/// The blocks of the log at `path`, read line by line (the file is never held whole).
+/// The first line is the log header; a torn last line (a write in progress) is skipped.
+pub fn read(path: &Path) -> std::io::Result<Vec<Block>> {
+    read_with_meta(path).map(|(b, _)| b)
+}
+
+/// Builds blocks directly from a parsed goose session export JSON page.
+pub fn from_export_value(export_val: &Value, sid: &str) -> Vec<Block> {
+    let mut blocks = Builder::default();
+    for frame in honk_wire::export::to_updates(export_val, sid) {
+        blocks.apply(&frame);
+    }
+    blocks.finish()
 }
 
 #[derive(Default)]
@@ -175,6 +198,90 @@ mod tests {
                     id: "a2".into(),
                     text: "two".into(),
                     created: Some(6)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn read_with_meta_extracts_paging_header_and_defaults_on_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let paged = dir.path().join("paged.jsonl");
+        let mut f = std::fs::File::create(&paged).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({ "epoch": 2, "resume_from": 5, "has_more": true, "before": "120", "total_messages": 620 })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({ "seq": 1, "id": null, "frame": chunk("user_message_chunk", "u1", "hi", None) })
+        )
+        .unwrap();
+        drop(f);
+        let (blocks, meta) = read_with_meta(&paged).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            meta,
+            crate::log::UpstreamPageMeta {
+                has_more: true,
+                before: Some("120".into()),
+                total_messages: Some(620),
+            }
+        );
+
+        let legacy = dir.path().join("legacy.jsonl");
+        let mut f = std::fs::File::create(&legacy).unwrap();
+        writeln!(f, "{}", json!({ "epoch": 1, "resume_from": null })).unwrap();
+        drop(f);
+        let (blocks, meta) = read_with_meta(&legacy).unwrap();
+        assert!(blocks.is_empty());
+        assert_eq!(meta, crate::log::UpstreamPageMeta::default());
+
+        let corrupt = dir.path().join("corrupt.jsonl");
+        std::fs::write(&corrupt, "not json\n").unwrap();
+        let (blocks, meta) = read_with_meta(&corrupt).unwrap();
+        assert!(blocks.is_empty());
+        assert_eq!(meta, crate::log::UpstreamPageMeta::default());
+    }
+
+    #[test]
+    fn from_export_value_converts_user_and_assistant_messages() {
+        let export = json!({
+            "conversation": [
+                {
+                    "id": "u1",
+                    "role": "user",
+                    "created": 100,
+                    "content": [{ "type": "text", "text": "hello" }],
+                    "metadata": { "userVisible": true, "agentVisible": true }
+                },
+                {
+                    "id": "a1",
+                    "role": "assistant",
+                    "created": 105,
+                    "content": [{ "type": "text", "text": "world" }],
+                    "metadata": { "userVisible": true, "agentVisible": true }
+                }
+            ]
+        });
+        let blocks = from_export_value(&export, "ses_1");
+        assert_eq!(
+            blocks,
+            vec![
+                Block {
+                    kind: Kind::User,
+                    id: "u1".into(),
+                    text: "hello".into(),
+                    created: Some(100),
+                },
+                Block {
+                    kind: Kind::Assistant,
+                    id: "a1".into(),
+                    text: "world".into(),
+                    created: Some(105),
                 },
             ]
         );

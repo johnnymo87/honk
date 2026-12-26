@@ -45,12 +45,17 @@ pub const MAX_CONCURRENT_EXPORTS: usize = 2;
 /// can sit in a session actor's queue inside `SessionMsg::Rebuilt`), and proceeding beats
 /// stalling that session forever.
 pub const EXPORT_PERMIT_WAIT: Duration = Duration::from_secs(30);
+pub const INITIAL_EXPORT_MESSAGES: usize = 500;
 
 /// A parsed session export. Holds one of the hub's export permits until dropped, so keep it
 /// (or its permit, via [`Export::into_permit`]) alive until the rebuild built from it is done.
 pub struct Export {
     value: Value,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    has_more: bool,
+    next_before: Option<String>,
+    total_messages: Option<usize>,
+    client_prompt_count: Option<usize>,
 }
 
 impl Export {
@@ -62,6 +67,30 @@ impl Export {
     /// Take the parsed export and release the permit now.
     pub fn into_value(self) -> Value {
         self.value
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.has_more
+    }
+
+    pub fn next_before(&self) -> Option<&str> {
+        self.next_before.as_deref()
+    }
+
+    pub fn total_messages(&self) -> Option<usize> {
+        self.total_messages
+    }
+
+    pub fn client_prompt_count(&self) -> Option<usize> {
+        self.client_prompt_count
+    }
+
+    pub fn upstream_meta(&self) -> crate::log::UpstreamPageMeta {
+        crate::log::UpstreamPageMeta {
+            has_more: self.has_more,
+            before: self.next_before.clone(),
+            total_messages: self.total_messages,
+        }
     }
 }
 
@@ -583,6 +612,16 @@ impl Hub {
             .expect("hub alive")
     }
 
+    pub fn supports_paged_export(&self) -> bool {
+        let init_val = self.control_init_result.read().unwrap();
+        let res = init_val.get("result").unwrap_or(&init_val);
+        let ver = res
+            .pointer("/agentCapabilities/_meta/goose/pagedExport")
+            .or_else(|| res.pointer("/_meta/goose/pagedExport"))
+            .and_then(Value::as_u64);
+        ver.is_some_and(|v| v >= 1)
+    }
+
     pub fn handle_initialize(&self, _params: &Value) -> Value {
         let init_val = self.control_init_result.read().unwrap().clone();
         let mut result_obj = match init_val.get("result") {
@@ -599,7 +638,10 @@ impl Hub {
                 serde_json::json!({
                     "protocol": honk_wire::PROTOCOL,
                     "version": env!("CARGO_PKG_VERSION"),
-                    "features": [honk_wire::FEATURE_RESUME_ONLY],
+                    "features": [
+                        honk_wire::FEATURE_RESUME_ONLY,
+                        honk_wire::FEATURE_HISTORY_PAGING,
+                    ],
                 }),
             );
         } else {
@@ -607,7 +649,10 @@ impl Hub {
                 "honk": {
                     "protocol": honk_wire::PROTOCOL,
                     "version": env!("CARGO_PKG_VERSION"),
-                    "features": [honk_wire::FEATURE_RESUME_ONLY],
+                    "features": [
+                        honk_wire::FEATURE_RESUME_ONLY,
+                        honk_wire::FEATURE_HISTORY_PAGING,
+                    ],
                 }
             });
         }
@@ -1148,19 +1193,48 @@ impl Hub {
         }
     }
 
-    pub async fn export(&self, sid: &str) -> anyhow::Result<Export> {
+    pub async fn export_page(
+        &self,
+        sid: &str,
+        limit: Option<usize>,
+        before: Option<&str>,
+    ) -> anyhow::Result<Export> {
+        let mut params = serde_json::json!({
+            "sessionId": sid,
+            "format": "json"
+        });
+        if let Some(l) = limit {
+            params["limit"] = serde_json::json!(l);
+        }
+        if let Some(b) = before {
+            params["before"] = serde_json::json!(b);
+        }
         let export_res = self
             .session_call(
                 sid,
                 "_goose/unstable/session/export",
-                serde_json::json!({
-                    "sessionId": sid,
-                    "format": "json"
-                }),
+                params,
                 Duration::from_secs(30),
             )
             .await
             .context("failed to call export on side connection")?;
+
+        let has_more = export_res
+            .get("hasMore")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let next_before = export_res
+            .get("nextBefore")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let total_messages = export_res
+            .get("totalMessages")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        let client_prompt_count = export_res
+            .get("clientPromptCount")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
 
         let data_str = export_res
             .get("data")
@@ -1189,7 +1263,20 @@ impl Hub {
         Ok(Export {
             value: session_val,
             permit,
+            has_more,
+            next_before,
+            total_messages,
+            client_prompt_count,
         })
+    }
+
+    pub async fn export_tail(&self, sid: &str, limit: usize) -> anyhow::Result<Export> {
+        self.export_page(sid, self.supports_paged_export().then_some(limit), None)
+            .await
+    }
+
+    pub async fn export(&self, sid: &str) -> anyhow::Result<Export> {
+        self.export_page(sid, None, None).await
     }
 
     pub async fn recover_sidecar_text(&self, info: &crate::state::SidecarRecoveryInfo) {
@@ -1202,19 +1289,23 @@ impl Hub {
             return;
         }
 
-        // Export with timeout (~15s) per item 3
-        let export_res =
-            match tokio::time::timeout(Duration::from_secs(15), self.export(&info.session)).await {
-                Ok(res) => res,
-                Err(_) => {
-                    tracing::warn!(
-                        "Session {}: timed out exporting session to recover text for {}",
-                        info.session,
-                        info.crid
-                    );
-                    return;
-                }
-            };
+        // Export tail with timeout (~15s) per item 3; fall back to full export if needed.
+        let export_res = match tokio::time::timeout(
+            Duration::from_secs(15),
+            self.export_tail(&info.session, INITIAL_EXPORT_MESSAGES),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::warn!(
+                    "Session {}: timed out exporting session to recover text for {}",
+                    info.session,
+                    info.crid
+                );
+                return;
+            }
+        };
 
         let Ok(exp) = export_res else {
             tracing::warn!(
@@ -1225,14 +1316,68 @@ impl Hub {
             return;
         };
 
-        let Some(text) = honk_wire::export::turn_text_at_index(&exp, prompt_index, user_text)
-        else {
-            tracing::warn!(
-                "Session {}: turn_text_at_index returned None for prompt_index {prompt_index} and crid {}",
-                info.session,
-                info.crid
-            );
-            return;
+        let tail_text = if !exp.has_more() {
+            honk_wire::export::turn_text_at_index(&exp, prompt_index, user_text)
+        } else if let Some(total_prompts) = exp.client_prompt_count() {
+            let tail_len = honk_wire::export::client_prompts(&exp).len();
+            let base_idx = total_prompts.saturating_sub(tail_len);
+            prompt_index.checked_sub(base_idx).and_then(|local_idx| {
+                honk_wire::export::turn_text_at_index(&exp, local_idx, user_text)
+            })
+        } else {
+            None
+        };
+
+        let has_more = exp.has_more();
+        drop(exp);
+
+        let text = match tail_text {
+            Some(t) => t,
+            None if has_more => {
+                let full_res = match tokio::time::timeout(
+                    Duration::from_secs(15),
+                    self.export(&info.session),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        tracing::warn!(
+                            "Session {}: timed out exporting full session to recover text for {}",
+                            info.session,
+                            info.crid
+                        );
+                        return;
+                    }
+                };
+                let Ok(full_exp) = full_res else {
+                    tracing::warn!(
+                        "Session {}: failed to export full session to recover text for {}",
+                        info.session,
+                        info.crid
+                    );
+                    return;
+                };
+                let Some(t) =
+                    honk_wire::export::turn_text_at_index(&full_exp, prompt_index, user_text)
+                else {
+                    tracing::warn!(
+                        "Session {}: turn_text_at_index returned None for prompt_index {prompt_index} and crid {}",
+                        info.session,
+                        info.crid
+                    );
+                    return;
+                };
+                t
+            }
+            None => {
+                tracing::warn!(
+                    "Session {}: turn_text_at_index returned None for prompt_index {prompt_index} and crid {}",
+                    info.session,
+                    info.crid
+                );
+                return;
+            }
         };
 
         let mut s = self.state.lock().await;
@@ -1811,13 +1956,17 @@ impl Hub {
 
             // Step 5: Export on a side connection -> new generation
             let t_export = std::time::Instant::now();
-            let export_val = hub.export(&sid_str).await.map_err(|e| ActivationError {
-                code: -32603,
-                message: format!("export failed during activation: {e:#}"),
-            })?;
+            let export_val = hub
+                .export_tail(&sid_str, INITIAL_EXPORT_MESSAGES)
+                .await
+                .map_err(|e| ActivationError {
+                    code: -32603,
+                    message: format!("export failed during activation: {e:#}"),
+                })?;
             let d_export = t_export.elapsed();
             let t_updates = std::time::Instant::now();
             let export_used = honk_wire::export::export_used_tokens(&export_val);
+            let upstream_meta = export_val.upstream_meta();
 
             let frames = honk_wire::export::to_updates(&export_val, &sid_str);
             let mut keys = std::collections::HashSet::new();
@@ -1827,7 +1976,9 @@ impl Hub {
                 }
             }
 
-            let raw_client_prompts = honk_wire::export::client_prompts(&export_val).len();
+            let raw_client_prompts = export_val
+                .client_prompt_count()
+                .unwrap_or_else(|| honk_wire::export::client_prompts(&export_val).len());
             let d_updates = t_updates.elapsed();
             let frame_count = frames.len();
             let t_log = std::time::Instant::now();
@@ -1842,6 +1993,7 @@ impl Hub {
                 export_used,
                 None,
                 None,
+                upstream_meta,
             )
             .await
             .map_err(|e| ActivationError {

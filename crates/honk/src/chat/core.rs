@@ -12,6 +12,8 @@ use super::types::{
     PromptSent, RunState,
 };
 
+pub const DEFAULT_TAIL_BLOCKS: usize = 200;
+
 #[derive(Clone, Debug)]
 pub(crate) struct PendingModelChain {
     pub target_model: String,
@@ -153,13 +155,19 @@ impl ChatCore {
                         "after": {
                             "epoch": cursor.epoch,
                             "seq": cursor.seq,
-                        }
+                        },
+                        "tail_blocks": DEFAULT_TAIL_BLOCKS,
                     }
                 }
             })
         } else {
             json!({
-                "sessionId": self.session_id
+                "sessionId": self.session_id,
+                "_meta": {
+                    "honk": {
+                        "tail_blocks": DEFAULT_TAIL_BLOCKS,
+                    }
+                }
             })
         }
     }

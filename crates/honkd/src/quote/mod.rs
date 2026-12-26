@@ -431,6 +431,52 @@ pub fn coordinator_program(cwd: &str) -> Option<String> {
         .then(|| tag.to_string())
 }
 
+fn count_complete_eligible_turns(blocks: &[turns::Block]) -> usize {
+    let mut count = 0usize;
+    let mut seen_user = false;
+    let mut in_compact = false;
+    let mut turn_counted = false;
+    for b in blocks {
+        match b.kind {
+            turns::Kind::User => {
+                seen_user = true;
+                in_compact = b.text.trim() == "/compact";
+                turn_counted = false;
+            }
+            turns::Kind::Assistant => {
+                if seen_user && !in_compact && !turn_counted && !b.text.trim().is_empty() {
+                    count += 1;
+                    turn_counted = true;
+                }
+            }
+        }
+    }
+    count
+}
+
+fn pick_needs_older(blocks: &[turns::Block], pick: &Pick) -> bool {
+    match pick {
+        Pick::Since => !blocks.iter().any(|b| {
+            b.kind == turns::Kind::User
+                && honk_wire::is_human_prompt(&b.text)
+                && b.text.trim() != "/compact"
+        }),
+        Pick::Prev => {
+            blocks
+                .iter()
+                .filter(|b| {
+                    b.kind == turns::Kind::User
+                        && honk_wire::is_human_prompt(&b.text)
+                        && b.text.trim() != "/compact"
+                })
+                .count()
+                < 2
+        }
+        Pick::Last { n } => count_complete_eligible_turns(blocks) < *n,
+        Pick::After { id, .. } => !blocks.iter().any(|b| b.id == *id),
+    }
+}
+
 /// A goose session id honkd may name a log file after.
 fn valid_sid(sid: &str) -> bool {
     !sid.is_empty()
@@ -657,13 +703,13 @@ impl Hub {
         // Sampled on both sides of the read: a run that ends mid-read may have left its reply
         // cut off on disk, so any doubt marks the last reply in progress (never trimmed).
         let running_before = self.is_session_running(&sid);
-        let blocks = {
+        let (mut blocks, mut meta) = {
             let permit = self.quote_reads.clone().acquire_owned().await;
             // The permit moves into the read, so a cancelled quote still holds it until the
             // read is done and the bound on concurrent reads holds.
             let read = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                turns::read(&path)
+                turns::read_with_meta(&path)
             });
             tokio::select! {
                 r = read => r
@@ -672,6 +718,33 @@ impl Hub {
                 _ = &mut cancel => return Err(QuoteError::Cancelled),
             }
         };
+        while meta.has_more && pick_needs_older(&blocks, &req.pick) {
+            let Some(before) = meta.before.clone() else {
+                break;
+            };
+            let exp = tokio::select! {
+                r = self.export_page(&sid, Some(crate::hub::INITIAL_EXPORT_MESSAGES), Some(&before)) => {
+                    r.map_err(|e| QuoteError::Failed(format!("paging older history: {e:#}")))?
+                }
+                _ = &mut cancel => return Err(QuoteError::Cancelled),
+            };
+            let older_blocks = turns::from_export_value(&exp, &sid);
+            meta = exp.upstream_meta();
+            drop(exp);
+            let mut prepended = {
+                let existing_ids: std::collections::HashSet<&str> =
+                    blocks.iter().map(|b| b.id.as_str()).collect();
+                older_blocks
+                    .into_iter()
+                    .filter(|b| !existing_ids.contains(b.id.as_str()))
+                    .collect::<Vec<_>>()
+            };
+            prepended.append(&mut blocks);
+            blocks = prepended;
+            if meta.before.as_deref() == Some(before.as_str()) {
+                break;
+            }
+        }
         let running = running_before || self.is_session_running(&sid);
         let (step, stats) = prepare_with_stats(
             &blocks,
@@ -1369,5 +1442,63 @@ mod tests {
             r_new.notices
         );
         assert!(!r_new.notices[0].contains("/quote prev"));
+    }
+
+    #[test]
+    fn pick_needs_older_checks_each_pick_variant() {
+        let wake = user("[sw wake run=r reason=mail] mail");
+        let compact = user("/compact");
+        let human = user("please check");
+
+        // Leading orphan assistant reply is not counted as a complete turn when paging.
+        assert!(pick_needs_older(&[ast("orphan", 1)], &Pick::Last { n: 1 }));
+        assert!(pick_needs_older(std::slice::from_ref(&wake), &Pick::Since));
+        assert!(pick_needs_older(
+            &[compact.clone(), ast("Compaction complete", 1)],
+            &Pick::Since
+        ));
+        assert!(!pick_needs_older(
+            std::slice::from_ref(&human),
+            &Pick::Since
+        ));
+
+        // Prev needs at least two non-/compact human prompts.
+        assert!(pick_needs_older(
+            &[human.clone(), compact.clone()],
+            &Pick::Prev
+        ));
+        assert!(!pick_needs_older(
+            &[human.clone(), human.clone()],
+            &Pick::Prev
+        ));
+
+        // Last { n } counts complete eligible turns (skips /compact and multi-block replies count once).
+        let blocks = vec![
+            wake.clone(),
+            ast("part 1", 1),
+            ast("part 2", 2),
+            compact.clone(),
+            ast("Compaction complete", 3),
+            human.clone(),
+            ast("answer", 4),
+        ];
+        assert!(!pick_needs_older(&blocks, &Pick::Last { n: 2 }));
+        assert!(pick_needs_older(&blocks, &Pick::Last { n: 3 }));
+
+        // After { id } stops when the anchor block id is present.
+        assert!(!pick_needs_older(
+            &blocks,
+            &Pick::After {
+                id: "a_4".into(),
+                inclusive: false
+            }
+        ));
+        assert!(pick_needs_older(
+            &blocks,
+            &Pick::After {
+                id: "a_missing".into(),
+                inclusive: false
+            }
+        ));
     }
 }
