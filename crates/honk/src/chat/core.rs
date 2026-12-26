@@ -1804,6 +1804,7 @@ impl ChatCore {
 
                 let result = frame.get("result").unwrap_or(&Value::Null);
                 self.update_model_state(result, true, effects);
+                effects.push(Effect::ModelChanged(model.clone()));
                 // If honkd's model list has been received, enforce recents hygiene by only
                 // recording models present in the known list (typos not recorded).
                 // Before a list reply arrives (or if honkd is too old to support _honk/model/list),
