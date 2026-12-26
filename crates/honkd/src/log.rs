@@ -44,10 +44,22 @@ pub enum Resume<'a> {
     Reset(&'a [Entry]),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamPageMeta {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_messages: Option<usize>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct LogHeader {
     epoch: u64,
     resume_from: Option<u64>,
+    #[serde(flatten, default)]
+    upstream: UpstreamPageMeta,
 }
 
 pub fn read_header_epoch(path: &Path) -> Result<u64> {
@@ -143,6 +155,7 @@ pub struct SessionLog {
     file: std::fs::File,
     epoch: u64,
     resume_from: Option<u64>,
+    upstream: UpstreamPageMeta,
     entries: Vec<Entry>,
     last_processed_id: Option<u64>,
 }
@@ -156,6 +169,22 @@ impl SessionLog {
         epoch: u64,
         resume_from: Option<u64>,
         frames: Vec<(Option<u64>, Value)>,
+    ) -> Result<Self> {
+        Self::create_with_meta(
+            path,
+            epoch,
+            resume_from,
+            frames,
+            UpstreamPageMeta::default(),
+        )
+    }
+
+    pub fn create_with_meta(
+        path: &Path,
+        epoch: u64,
+        resume_from: Option<u64>,
+        frames: Vec<(Option<u64>, Value)>,
+        upstream: UpstreamPageMeta,
     ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -180,7 +209,11 @@ impl SessionLog {
         }
         let mut tmp_file = opts.open(&tmp_path)?;
 
-        let header = LogHeader { epoch, resume_from };
+        let header = LogHeader {
+            epoch,
+            resume_from,
+            upstream: upstream.clone(),
+        };
         let mut buf = serde_json::to_string(&header)?;
         buf.push('\n');
 
@@ -225,6 +258,7 @@ impl SessionLog {
             file,
             epoch,
             resume_from,
+            upstream,
             entries,
             last_processed_id: last_upstream_id,
         })
@@ -259,6 +293,7 @@ impl SessionLog {
 
         let epoch = header.epoch;
         let resume_from = header.resume_from;
+        let upstream = header.upstream;
         let mut last_upstream_id = resume_from;
         let mut entries = Vec::new();
         let mut valid_file_len = offset;
@@ -319,6 +354,7 @@ impl SessionLog {
             file,
             epoch,
             resume_from,
+            upstream,
             entries,
             last_processed_id: last_upstream_id,
         })
@@ -413,6 +449,10 @@ impl SessionLog {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    pub fn upstream_meta(&self) -> &UpstreamPageMeta {
+        &self.upstream
     }
 
     pub fn read_redo_sidecar(&self) -> Result<Vec<Value>> {
@@ -545,6 +585,68 @@ pub fn last_usage_frame(entries: &[Entry]) -> Option<Value> {
         honk_wire::usage(frame.pointer("/params/update")?)?;
         Some(frame)
     })
+}
+
+/// Returns a turn-aligned tail slice of `entries` containing at least `limit_blocks` distinct
+/// blocks (non-block frames like `usage_update` do not increment the count), extended backwards
+/// to the nearest preceding `BlockKey::User` block (up to `limit_blocks + 200` distinct blocks
+/// for pathological single-turn histories) without splitting contiguous multi-chunk blocks.
+///
+/// Returns `(slice, next_before_seq)`, where `next_before_seq` is `Some(slice[0].seq)` when
+/// earlier entries exist before the slice.
+pub fn tail_slice_turn_aligned(entries: &[Entry], limit_blocks: usize) -> (&[Entry], Option<u64>) {
+    if entries.is_empty() || limit_blocks == 0 {
+        return (entries, None);
+    }
+    let cap = limit_blocks.saturating_add(200);
+    let mut seen: std::collections::HashSet<honk_wire::BlockKey> = std::collections::HashSet::new();
+    let mut cut_key: Option<honk_wire::BlockKey> = None;
+    let mut start_idx = entries.len();
+    let mut hit_prev_block = false;
+
+    for i in (0..entries.len()).rev() {
+        let frame = entries[i].frame();
+        let Some(key) = frame
+            .pointer("/params/update")
+            .and_then(honk_wire::block_key)
+        else {
+            continue;
+        };
+
+        if let Some(ref ck) = cut_key {
+            if &key == ck {
+                start_idx = i;
+                continue;
+            }
+            hit_prev_block = true;
+            break;
+        }
+
+        let is_user = matches!(key, honk_wire::BlockKey::User(_));
+        seen.insert(key.clone());
+
+        if seen.len() >= limit_blocks && (is_user || seen.len() >= cap) {
+            cut_key = Some(key);
+            start_idx = i;
+        }
+    }
+
+    if !hit_prev_block {
+        start_idx = 0;
+    }
+
+    let before_seq = (start_idx > 0).then(|| entries[start_idx].seq);
+    (&entries[start_idx..], before_seq)
+}
+
+/// Returns a turn-aligned slice ending strictly before `before_seq`.
+pub fn page_before_turn_aligned(
+    entries: &[Entry],
+    before_seq: u64,
+    limit_blocks: usize,
+) -> (&[Entry], Option<u64>) {
+    let end_idx = entries.partition_point(|e| e.seq < before_seq);
+    tail_slice_turn_aligned(&entries[..end_idx], limit_blocks)
 }
 
 #[cfg(test)]
@@ -952,5 +1054,158 @@ mod tests {
 
         // 6. Delete again is idempotent (does not error)
         delete_redo_sidecar(&log_p).unwrap();
+    }
+
+    fn user_chunk(msg_id: &str, text: &str) -> Value {
+        crate::rpc::notification(
+            "session/update",
+            json!({
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": msg_id,
+                    "content": {
+                        "type": "text",
+                        "text": text,
+                    }
+                }
+            }),
+        )
+    }
+
+    #[test]
+    fn log_header_upstream_meta_round_trip_and_legacy_compat() {
+        let legacy: LogHeader = serde_json::from_str(r#"{"epoch":1,"resume_from":null}"#).unwrap();
+        assert_eq!(legacy.epoch, 1);
+        assert_eq!(legacy.resume_from, None);
+        assert_eq!(legacy.upstream, UpstreamPageMeta::default());
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"epoch":1,"resume_from":null}"#
+        );
+
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("paged.jsonl");
+        let meta = UpstreamPageMeta {
+            has_more: true,
+            before: Some("42".into()),
+            total_messages: Some(1200),
+        };
+        let log = SessionLog::create_with_meta(
+            &p,
+            3,
+            Some(9),
+            vec![(None, user_chunk("u1", "hi"))],
+            meta.clone(),
+        )
+        .unwrap();
+        assert_eq!(log.upstream_meta(), &meta);
+        drop(log);
+
+        let reopened = SessionLog::open(&p).unwrap();
+        assert_eq!(reopened.upstream_meta(), &meta);
+        assert_eq!(reopened.epoch(), 3);
+        assert_eq!(reopened.resume_from(), Some(9));
+    }
+
+    #[test]
+    fn tail_slice_turn_aligned_small_and_multi_turn() {
+        // Small log: no split
+        let small = vec![
+            Entry::new(1, None, &user_chunk("u1", "hello")),
+            Entry::new(2, None, &chunk("a1", "world")),
+        ];
+        let (s, before) = tail_slice_turn_aligned(&small, 10);
+        assert_eq!(s.len(), 2);
+        assert_eq!(before, None);
+
+        // Multi-turn log with multi-chunk blocks and usage frames
+        let entries = vec![
+            Entry::new(1, None, &user_chunk("u1", "first")),
+            Entry::new(2, None, &chunk("a1", "r1")),
+            Entry::new(3, None, &usage_frame(100, 1000)),
+            Entry::new(4, None, &user_chunk("u2", "sec")),
+            Entry::new(5, None, &user_chunk("u2", "ond")),
+            Entry::new(6, None, &chunk("a2", "p1")),
+            Entry::new(7, None, &chunk("a2", "p2")),
+            Entry::new(8, None, &usage_frame(200, 1000)),
+        ];
+
+        // limit_blocks = 1 sees a2, extends to include all chunks of u2
+        let (tail, before) = tail_slice_turn_aligned(&entries, 1);
+        assert_eq!(
+            tail.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![4, 5, 6, 7, 8]
+        );
+        assert_eq!(before, Some(4));
+
+        // Walk to start with zero gaps or duplicates
+        let (prev, before2) = page_before_turn_aligned(&entries, before.unwrap(), 1);
+        assert_eq!(
+            prev.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(before2, None);
+
+        let mut combined: Vec<u64> = prev.iter().map(|e| e.seq).collect();
+        combined.extend(tail.iter().map(|e| e.seq));
+        assert_eq!(combined, (1..=8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn tail_slice_turn_aligned_pathological_turn_cap_and_full_walk() {
+        // One user message followed by 250 distinct assistant blocks (some multi-chunk).
+        let mut entries = vec![Entry::new(1, None, &user_chunk("u0", "start"))];
+        let mut seq = 2u64;
+        for i in 0..250 {
+            let id = format!("a{i}");
+            entries.push(Entry::new(seq, None, &chunk(&id, "part1")));
+            seq += 1;
+            if i % 5 == 0 {
+                entries.push(Entry::new(seq, None, &chunk(&id, "part2")));
+                seq += 1;
+            }
+        }
+
+        // With limit = 10, cap = 210 distinct blocks -> stops before u0 without splitting multi-chunk blocks.
+        let (tail, before) = tail_slice_turn_aligned(&entries, 10);
+        assert!(before.is_some());
+        let first_tail_frame = tail[0].frame();
+        let first_key = first_tail_frame
+            .pointer("/params/update")
+            .and_then(honk_wire::block_key)
+            .unwrap();
+        // Verify the block at the boundary was NOT split.
+        let prev_entries = &entries[..entries.partition_point(|e| e.seq < before.unwrap())];
+        let last_prev_key = prev_entries
+            .last()
+            .unwrap()
+            .frame()
+            .pointer("/params/update")
+            .and_then(honk_wire::block_key);
+        assert_ne!(Some(first_key), last_prev_key);
+
+        // Count distinct blocks in tail == 210.
+        let distinct: std::collections::HashSet<_> = tail
+            .iter()
+            .filter_map(|e| {
+                e.frame()
+                    .pointer("/params/update")
+                    .and_then(honk_wire::block_key)
+            })
+            .collect();
+        assert_eq!(distinct.len(), 210);
+
+        // Walk remaining pages to start and verify exact coverage with zero gaps/duplicates.
+        let mut pages: Vec<Vec<u64>> = vec![tail.iter().map(|e| e.seq).collect()];
+        let mut cursor = before;
+        while let Some(b) = cursor {
+            let (p, next) = page_before_turn_aligned(&entries, b, 10);
+            pages.push(p.iter().map(|e| e.seq).collect());
+            cursor = next;
+        }
+        pages.reverse();
+        let flat: Vec<u64> = pages.into_iter().flatten().collect();
+        assert_eq!(flat, entries.iter().map(|e| e.seq).collect::<Vec<_>>());
     }
 }
