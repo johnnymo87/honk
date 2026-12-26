@@ -2664,6 +2664,9 @@ async fn test_driver_dump_stale_emits_history_load_failed() {
                     ))
                     .await
                     .unwrap();
+                    // Keep the socket open until the driver shuts down so the
+                    // close frame does not race ahead of the stale reply.
+                    while let Some(Ok(_)) = ws.next().await {}
                     break;
                 }
             }
