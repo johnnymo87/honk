@@ -114,6 +114,7 @@ pub enum Effect {
     Detach,
     Reattach,
     RecordRecentModel(String),
+    ModelChanged(String),
     ModelList {
         provider: Option<String>,
         current: Option<String>,

@@ -102,6 +102,21 @@ pub fn resolve_bin_from(
     None
 }
 
+/// Returns true if `honk_url` points at a loopback host (`localhost`, `127.0.0.1`,
+/// `::1`, or any loopback IP). Non-local URLs must not touch local `model-switch`
+/// state because goose session IDs (`YYYYMMDD_N`) collide across machines.
+pub fn is_loopback_url(honk_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(honk_url) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 /// Resolves `ModelHoldSettings` from the process environment, or `None` if
 /// `model-switch` is not installed (or disabled via empty `HONK_MODEL_SWITCH_BIN`).
 pub fn resolve_settings() -> Option<ModelHoldSettings> {
@@ -112,7 +127,18 @@ pub fn resolve_settings() -> Option<ModelHoldSettings> {
     })
 }
 
+/// Resolves `ModelHoldSettings` only when `honk_url` targets loopback.
+pub fn resolve_settings_for_url(honk_url: &str) -> Option<ModelHoldSettings> {
+    if !is_loopback_url(honk_url) {
+        return None;
+    }
+    resolve_settings()
+}
+
 /// Runs `model-switch pin goose:<session_id> <choice> --note ... --by honk`.
+///
+/// Does not set `kill_on_drop` so a slow pin that outlives `EXIT_GRACE` can
+/// finish its atomic write cleanly; only our own `settings.timeout` kills it.
 ///
 /// Returns `Ok(true)` if pinned, `Ok(false)` if `model` is outside the fleet
 /// pair (no-op), or `Err(reason)` if the pin command failed or timed out.
@@ -121,39 +147,66 @@ pub async fn pin_model(
     goose_session_id: &str,
     model: &str,
 ) -> Result<bool, String> {
+    use tokio::io::AsyncReadExt;
+
     let Some(choice) = fleet_pair_choice(model) else {
         return Ok(false);
     };
 
     let target = format!("goose:{goose_session_id}");
-    let note = format!("honk chat --new --model {model}");
-    let child = tokio::process::Command::new(&settings.bin)
+    let note = format!("honk chat --model {model}");
+    let mut child = tokio::process::Command::new(&settings.bin)
         .args(["pin", &target, choice, "--note", &note, "--by", "honk"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", settings.bin))?;
 
-    let output = tokio::time::timeout(settings.timeout, child.wait_with_output())
-        .await
-        .map_err(|_| format!("timed out after {}s", settings.timeout.as_secs()))?
-        .map_err(|e| format!("wait failed: {e}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let run = async {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let read_out = async {
+            match stdout_pipe.as_mut() {
+                Some(s) => s.read_to_end(&mut out).await.map(|_| ()),
+                None => Ok(()),
+            }
+        };
+        let read_err = async {
+            match stderr_pipe.as_mut() {
+                Some(s) => s.read_to_end(&mut err).await.map(|_| ()),
+                None => Ok(()),
+            }
+        };
+        tokio::try_join!(read_out, read_err)?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status, out, err))
+    };
 
-    if output.status.success() {
+    let (status, out, err) = match tokio::time::timeout(settings.timeout, run).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(format!("wait failed: {e}")),
+        Err(_) => {
+            let _ = child.start_kill();
+            return Err(format!("timed out after {}s", settings.timeout.as_secs()));
+        }
+    };
+
+    if status.success() {
         return Ok(true);
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&err);
+    let stdout = String::from_utf8_lossy(&out);
     let detail = stderr
         .lines()
         .rev()
         .find(|l| !l.trim().is_empty())
         .or_else(|| stdout.lines().rev().find(|l| !l.trim().is_empty()))
         .map(|l| l.trim().to_string())
-        .unwrap_or_else(|| match output.status.code() {
+        .unwrap_or_else(|| match status.code() {
             Some(c) => format!("exit {c}"),
             None => "killed by signal".to_string(),
         });
@@ -164,6 +217,16 @@ pub async fn pin_model(
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn is_loopback_url_distinguishes_local_and_remote() {
+        assert!(is_loopback_url("http://127.0.0.1:4280/acp"));
+        assert!(is_loopback_url("ws://localhost:4280/acp"));
+        assert!(is_loopback_url("http://[::1]:4280/acp"));
+        assert!(!is_loopback_url("http://devbox:4280/acp"));
+        assert!(!is_loopback_url("https://10.0.0.5:4280/acp"));
+        assert!(!is_loopback_url("not-a-url"));
+    }
 
     #[test]
     fn fleet_pair_choice_matches_modelswitch_normalize() {
@@ -292,7 +355,7 @@ mod tests {
                 "goose:20261226_42",
                 "opus",
                 "--note",
-                "honk chat --new --model claude-opus-5-6",
+                "honk chat --model claude-opus-5-6",
                 "--by",
                 "honk",
             ]

@@ -132,24 +132,58 @@ fn spawn_tagging(
     })
 }
 
-/// Pins an explicitly chosen `--model` in `model-switch` in the background so
-/// the fleet model switch does not move the session. Silent on success and for
-/// off-pair models; emits a non-fatal warning on failure.
-fn spawn_model_hold(
-    settings: crate::model_hold::ModelHoldSettings,
-    goose_session_id: String,
-    model: String,
+/// Serialized, latest-wins worker for `model-switch pin` calls on a session.
+///
+/// Rapid model switches (e.g. F2 cycling) coalesce so the final choice always
+/// wins and independent subprocesses cannot finish out of order. Dropping the
+/// queue on driver exit closes the channel so the worker drains its final pin
+/// within `EXIT_GRACE`.
+struct ModelHoldQueue {
+    tx: mpsc::UnboundedSender<String>,
     unconfirmed: UnconfirmedCell,
-    ui_tx: mpsc::UnboundedSender<UiEvent>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Err(why) = crate::model_hold::pin_model(&settings, &goose_session_id, &model).await {
-            let _ = ui_tx.send(UiEvent::Notice(Notice::warning(format!(
-                "model: not pinned (model-switch pin: {why}); the fleet model switch may move it"
-            ))));
-        }
-        *unconfirmed.lock().unwrap() = None;
-    })
+}
+
+impl ModelHoldQueue {
+    fn start(
+        settings: crate::model_hold::ModelHoldSettings,
+        goose_session_id: String,
+        ui_tx: mpsc::UnboundedSender<UiEvent>,
+        background: &BackgroundTasks,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let unconfirmed: UnconfirmedCell = Arc::new(std::sync::Mutex::new(None));
+        let unconfirmed_worker = unconfirmed.clone();
+        let task = tokio::spawn(async move {
+            while let Some(mut model) = rx.recv().await {
+                while let Ok(newer) = rx.try_recv() {
+                    model = newer;
+                }
+                if let Err(why) =
+                    crate::model_hold::pin_model(&settings, &goose_session_id, &model).await
+                {
+                    let _ = ui_tx.send(UiEvent::Notice(Notice::warning(format!(
+                        "model: not pinned (model-switch pin: {why}); the fleet model switch may move it"
+                    ))));
+                }
+                if rx.is_empty() {
+                    *unconfirmed_worker.lock().unwrap() = None;
+                }
+            }
+            *unconfirmed_worker.lock().unwrap() = None;
+        });
+        background.lock().unwrap().push((unconfirmed.clone(), task));
+        Self { tx, unconfirmed }
+    }
+
+    fn enqueue(&self, goose_session_id: &str, model: &str) {
+        let Some(choice) = crate::model_hold::fleet_pair_choice(model) else {
+            return;
+        };
+        *self.unconfirmed.lock().unwrap() = Some(format!(
+            "model: pinning {goose_session_id} to {choice} was not confirmed before exit; run `model-switch pin goose:{goose_session_id} {choice}` if needed"
+        ));
+        let _ = self.tx.send(model.to_string());
+    }
 }
 
 /// How long quitting waits for post-create work still in flight (pigeon
@@ -390,6 +424,7 @@ async fn process_effects(
     list_paging: &mut ListPagingState,
     known_cwd: &mut Option<String>,
     recent_dir: Option<&Path>,
+    model_hold: Option<&ModelHoldQueue>,
 ) -> EffectAction {
     for effect in effects {
         match effect {
@@ -493,6 +528,11 @@ async fn process_effects(
             }
             Effect::RecordRecentModel(id) => {
                 record_recent_model(recent_dir, &id);
+            }
+            Effect::ModelChanged(id) => {
+                if let Some(q) = model_hold {
+                    q.enqueue(&core.session_id, &id);
+                }
             }
             Effect::ModelList {
                 provider,
@@ -613,7 +653,7 @@ async fn run_driver(
         max_turns: opts.max_turns,
     };
 
-    let mut core = match opts.target.clone() {
+    let (mut core, initial_model_set) = match opts.target.clone() {
         Target::New {
             cwd,
             extensions,
@@ -846,6 +886,7 @@ async fn run_driver(
             }
 
             let mut model_config_options = None;
+            let mut initial_model_set: Option<String> = None;
             if let Some(ref initial_model_arg) = opts.model {
                 // Fetch model list to resolve provider if cross-provider
                 let list_req_id = ids.allocate();
@@ -1042,24 +1083,7 @@ async fn run_driver(
                                     let res = frame.get("result").cloned().unwrap_or(Value::Null);
                                     model_config_options = Some(res);
                                     record_recent_model(opts.recent_dir.as_deref(), &target_model);
-                                    if let Some(settings) = opts.model_hold.clone()
-                                        && let Some(choice) =
-                                            crate::model_hold::fleet_pair_choice(&target_model)
-                                    {
-                                        let unconfirmed_text = format!(
-                                            "model: pinning {session_id} to {choice} was not confirmed before exit; run `model-switch pin goose:{session_id} {choice}` if needed"
-                                        );
-                                        let unconfirmed =
-                                            Arc::new(std::sync::Mutex::new(Some(unconfirmed_text)));
-                                        let task = spawn_model_hold(
-                                            settings,
-                                            session_id.to_string(),
-                                            target_model.clone(),
-                                            unconfirmed.clone(),
-                                            ui_tx.clone(),
-                                        );
-                                        background.lock().unwrap().push((unconfirmed, task));
-                                    }
+                                    initial_model_set = Some(target_model.clone());
                                 }
                             }
                             Ok(Err(e)) => {
@@ -1082,10 +1106,22 @@ async fn run_driver(
             if let Some(ref m_res) = model_config_options {
                 core.set_config_options(m_res);
             }
-            core
+            (core, initial_model_set)
         }
-        Target::Attach(session_id) => ChatCore::new(session_id, chat_opts, Instant::now()),
+        Target::Attach(session_id) => (ChatCore::new(session_id, chat_opts, Instant::now()), None),
     };
+
+    let model_hold_queue = opts.model_hold.clone().map(|settings| {
+        ModelHoldQueue::start(
+            settings,
+            core.session_id.clone(),
+            ui_tx.clone(),
+            &background,
+        )
+    });
+    if let (Some(q), Some(m)) = (&model_hold_queue, initial_model_set.as_deref()) {
+        q.enqueue(&core.session_id, m);
+    }
 
     let (load_id, method, params) = core.attach_request();
     if let Err(e) = conn.send_request(load_id, &method, params).await {
@@ -1141,6 +1177,7 @@ async fn run_driver(
                             &mut list_paging,
                             &mut known_cwd,
                             opts.recent_dir.as_deref(),
+                            model_hold_queue.as_ref(),
                         ).await;
                         if matches!(action, EffectAction::Exit) {
                             return;
@@ -1176,6 +1213,7 @@ async fn run_driver(
                             &mut list_paging,
                             &mut known_cwd,
                             opts.recent_dir.as_deref(),
+                            model_hold_queue.as_ref(),
                         ).await;
                         if matches!(action, EffectAction::Exit) {
                             return;
@@ -1211,6 +1249,7 @@ async fn run_driver(
                             &mut list_paging,
                             &mut known_cwd,
                             opts.recent_dir.as_deref(),
+                            model_hold_queue.as_ref(),
                         ).await;
                         if matches!(action, EffectAction::Exit) {
                             return;
@@ -1236,6 +1275,7 @@ async fn run_driver(
                             &mut list_paging,
                             &mut known_cwd,
                             opts.recent_dir.as_deref(),
+                            model_hold_queue.as_ref(),
                         ).await;
                         if matches!(action, EffectAction::Exit) {
                             return;
@@ -1463,6 +1503,7 @@ async fn run_driver(
                             &mut list_paging,
                             &mut known_cwd,
                             opts.recent_dir.as_deref(),
+                            model_hold_queue.as_ref(),
                         ).await;
                         if matches!(action, EffectAction::Exit) {
                             return;
@@ -1559,6 +1600,7 @@ async fn run_driver(
                                 &mut list_paging,
                                 &mut known_cwd,
                                 opts.recent_dir.as_deref(),
+                                model_hold_queue.as_ref(),
                             ).await;
                             if matches!(action, EffectAction::Exit) {
                                 return;
@@ -1612,6 +1654,7 @@ async fn run_driver(
                     &mut list_paging,
                     &mut known_cwd,
                     opts.recent_dir.as_deref(),
+                    model_hold_queue.as_ref(),
                 ).await;
                 if matches!(action, EffectAction::Exit) {
                     return;

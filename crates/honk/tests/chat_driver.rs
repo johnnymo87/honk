@@ -5475,7 +5475,7 @@ async fn test_new_session_model_hold_pins_on_success_and_warns_on_failure() {
     assert_eq!(
         logged.as_deref(),
         Some(
-            "pin\ngoose:20261226_99\nopus\n--note\nhonk chat --new --model claude-opus-5-6\n--by\nhonk\n"
+            "pin\ngoose:20261226_99\nopus\n--note\nhonk chat --model claude-opus-5-6\n--by\nhonk\n"
         )
     );
     assert!(
@@ -5504,6 +5504,240 @@ async fn test_new_session_model_hold_pins_on_success_and_warns_on_failure() {
             .iter()
             .any(|n| n.text.contains("not pinned") && n.text.contains("state dir locked")),
         "expected pin failure warning, got: {notices:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_model_hold_repins_when_user_switches_model_mid_session() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("pins.log");
+    let bin_path = dir.path().join("fake-model-switch");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s %s %s\\n' \"$1\" \"$2\" \"$3\" >> {}\n",
+        log_path.display()
+    );
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(&bin_path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let (url, server_task) = fake_ws_server(|listener| {
+        Box::pin(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws =
+                tokio_tungstenite::accept_hdr_async(tcp, |_req: &Request, resp: Response| Ok(resp))
+                    .await
+                    .unwrap();
+
+            // 1. initialize
+            let msg = ws.next().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({ "jsonrpc": "2.0", "id": v["id"], "result": { "protocolVersion": 1 } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 2. session/new
+            let msg = ws.next().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": v["id"],
+                    "result": {
+                        "sessionId": "20261226_100",
+                        "configOptions": [{
+                            "id": "model",
+                            "type": "select",
+                            "currentValue": "gemini-4-neon",
+                            "options": []
+                        }]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 3. _honk/model/list
+            let msg = ws.next().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({ "jsonrpc": "2.0", "id": v["id"], "result": { "models": [] } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 4. initial session/set_config_option (opus)
+            let msg = ws.next().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": v["id"],
+                    "result": {
+                        "configOptions": [{
+                            "id": "model",
+                            "type": "select",
+                            "currentValue": "claude-opus-5-6",
+                            "options": []
+                        }]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 5. session/load + _honk/replay_done
+            let msg = ws.next().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": v["id"],
+                    "result": {
+                        "_meta": { "honk": { "run": { "state": "idle" } } }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": honk_wire::method::REPLAY_DONE,
+                    "params": { "sessionId": "20261226_100", "epoch": 1, "seq": 0 }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 6. mid-session session/set_config_option (neon)
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v.get("method").and_then(Value::as_str) == Some("session/set_config_option") {
+                    let chosen = v
+                        .pointer("/params/value")
+                        .and_then(Value::as_str)
+                        .unwrap_or("gemini-4-neon");
+                    ws.send(Message::Text(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": v["id"],
+                            "result": {
+                                "configOptions": [{
+                                    "id": "model",
+                                    "type": "select",
+                                    "currentValue": chosen,
+                                    "options": []
+                                }]
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+        })
+    })
+    .await;
+
+    let mut opts = DriverOpts::new(
+        url,
+        "sekrit",
+        Target::New {
+            cwd: dir.path().to_path_buf(),
+            extensions: None,
+            mcp: None,
+        },
+    );
+    opts.no_swarm = true;
+    opts.model = Some("claude-opus-5-6".into());
+    opts.recent_dir = Some(dir.path().join("recent"));
+    opts.model_hold = Some(honk::model_hold::ModelHoldSettings {
+        bin: bin_path.to_string_lossy().to_string(),
+        timeout: Duration::from_secs(5),
+    });
+
+    let (handle, mut rx) = start(opts).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(UiEvent::State(s))) =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            && !s.replaying
+            && s.model.as_deref() == Some("claude-opus-5-6")
+        {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "expected driver to finish replay on opus");
+
+    // Simulate F2 cycle (record_recent: false) to gemini-4-neon
+    handle
+        .send(UiCommand::SetModel {
+            id: "gemini-4-neon".into(),
+            provider: None,
+            record_recent: false,
+        })
+        .unwrap();
+
+    let mut switched_to_neon = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Some(UiEvent::State(s))) =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            && s.model.as_deref() == Some("gemini-4-neon")
+        {
+            switched_to_neon = true;
+            break;
+        }
+    }
+    assert!(switched_to_neon, "expected mid-session switch to neon");
+
+    // Graceful shutdown drains the serialized ModelHoldQueue before returning.
+    let _ = handle.send(UiCommand::Shutdown);
+    while tokio::time::timeout(Duration::from_millis(300), rx.recv())
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {}
+    let _ = server_task.await;
+
+    let logged = std::fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines.last().copied(),
+        Some("pin goose:20261226_100 neon"),
+        "final pin must be neon after mid-session switch; log: {lines:?}"
     );
 }
 
