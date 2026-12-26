@@ -2897,7 +2897,7 @@ impl Viewport {
             if delta >= 0 {
                 return;
             }
-            let up = (-delta as i64) as usize;
+            let up = delta.unsigned_abs() as usize;
             self.resolve_from_tail(transcript, width, height, up);
             return;
         }
@@ -2910,7 +2910,7 @@ impl Viewport {
         };
 
         if delta < 0 {
-            let up = (-delta as i64) as usize;
+            let up = delta.unsigned_abs() as usize;
             if up <= offset {
                 offset -= up;
             } else {

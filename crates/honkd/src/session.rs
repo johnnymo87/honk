@@ -1320,18 +1320,25 @@ impl Session {
                     )
                     .await?;
 
-                let load_reply = session_upstream
+                let t_reactivate = std::time::Instant::now();
+                let t_load = std::time::Instant::now();
+                let mut load_reply = session_upstream
                     .call(
                         "session/load",
                         json!({
                             "sessionId": &sid,
                             "cwd": stored_cwd,
-                            "mcpServers": []
+                            "mcpServers": [],
+                            "_meta": { "replayTail": 1 }
                         }),
                         Some(&sid),
                         Duration::from_secs(30),
                     )
                     .await?;
+                if let Some(meta) = load_reply.get_mut("_meta").and_then(Value::as_object_mut) {
+                    meta.remove("replaySkipped");
+                }
+                let d_load = t_load.elapsed();
 
                 let (up_handle, mut event_rx) = session_upstream.split();
 
@@ -1356,10 +1363,13 @@ impl Session {
                     initial_events.push(ev);
                 }
 
+                let t_export = std::time::Instant::now();
                 let export_val = hub.export(&sid).await?;
+                let d_export = t_export.elapsed();
                 let export_used = honk_wire::export::export_used_tokens(&export_val);
                 let raw_client_prompts = honk_wire::export::client_prompts(&export_val).len();
                 let frames = honk_wire::export::to_updates(&export_val, &sid);
+                let frame_count = frames.len();
                 let mut keys = HashSet::new();
                 for f in &frames {
                     if let Some(k) = f.pointer("/params/update").and_then(honk_wire::block_key) {
@@ -1367,6 +1377,7 @@ impl Session {
                     }
                 }
 
+                let t_log = std::time::Instant::now();
                 let (new_log, next_epoch) = create_new_generation_from_export(
                     &sid,
                     &state_dir,
@@ -1380,6 +1391,17 @@ impl Session {
                     None,
                 )
                 .await?;
+                let d_log = t_log.elapsed();
+                tracing::info!(
+                    sessionId = %sid,
+                    total_ms = t_reactivate.elapsed().as_millis() as u64,
+                    load_ms = d_load.as_millis() as u64,
+                    export_ms = d_export.as_millis() as u64,
+                    log_ms = d_log.as_millis() as u64,
+                    frames = frame_count,
+                    epoch = next_epoch,
+                    "reactivated session"
+                );
 
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

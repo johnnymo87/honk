@@ -1752,6 +1752,12 @@ impl Hub {
                     code: -32603,
                     message: format!("failed to call session/load: {e:#}"),
                 })?;
+            // Strip goose's `_meta.replaySkipped` from the load reply we store as `init_result`:
+            // honkd discards load replay and rebuilds the full log from export, so viewers receive
+            // the complete history and must not be told history was skipped.
+            if let Some(meta) = load_reply.get_mut("_meta").and_then(Value::as_object_mut) {
+                meta.remove("replaySkipped");
+            }
             let d_load = t_load.elapsed();
 
             if let Some(cmd) = &hub.args.on_load_model_cmd {
