@@ -1645,8 +1645,10 @@ impl Hub {
     }
 
     async fn activate_session_inner(&self, sid: &str) -> Result<SessionHandle, ActivationError> {
+        let t_activate = std::time::Instant::now();
         // Step 1: Find cwd in session/list on control connection
         let stored_cwd = self.get_stored_cwd(sid).await?;
+        let d_info = t_activate.elapsed();
 
         // Step 2: Create a new connection, persisting its id first
         let init_opts = UpstreamOpts {
@@ -1729,14 +1731,18 @@ impl Hub {
                     message: format!("failed to subscribe session stream: {e:#}"),
                 })?;
 
-            // Step 4: session/load {sessionId, cwd: stored, mcpServers: []}; discard its replay frames (C1)
+            // Step 4: session/load {sessionId, cwd: stored, mcpServers: [], _meta: {replayTail: 1}};
+            // discard its replay frames (C1). Requesting a 1-message tail avoids asking goose to
+            // serialize and stream tens of thousands of replay frames we immediately throw away.
+            let t_load = std::time::Instant::now();
             let mut load_reply = session_upstream
                 .call(
                     "session/load",
                     json!({
                         "sessionId": &sid_str,
                         "cwd": stored_cwd_clone,
-                        "mcpServers": []
+                        "mcpServers": [],
+                        "_meta": { "replayTail": 1 }
                     }),
                     Some(&sid_str),
                     Duration::from_secs(30),
@@ -1746,6 +1752,7 @@ impl Hub {
                     code: -32603,
                     message: format!("failed to call session/load: {e:#}"),
                 })?;
+            let d_load = t_load.elapsed();
 
             if let Some(cmd) = &hub.args.on_load_model_cmd {
                 crate::load_model_hook::maybe_switch_model_on_load(
@@ -1797,10 +1804,13 @@ impl Hub {
             }
 
             // Step 5: Export on a side connection -> new generation
+            let t_export = std::time::Instant::now();
             let export_val = hub.export(&sid_str).await.map_err(|e| ActivationError {
                 code: -32603,
                 message: format!("export failed during activation: {e:#}"),
             })?;
+            let d_export = t_export.elapsed();
+            let t_updates = std::time::Instant::now();
             let export_used = honk_wire::export::export_used_tokens(&export_val);
 
             let frames = honk_wire::export::to_updates(&export_val, &sid_str);
@@ -1812,6 +1822,9 @@ impl Hub {
             }
 
             let raw_client_prompts = honk_wire::export::client_prompts(&export_val).len();
+            let d_updates = t_updates.elapsed();
+            let frame_count = frames.len();
+            let t_log = std::time::Instant::now();
             let (new_log, next_epoch) = crate::session::create_new_generation_from_export(
                 &sid_str,
                 &hub.state_dir,
@@ -1829,6 +1842,19 @@ impl Hub {
                 code: -32603,
                 message: format!("failed to create session log: {e:#}"),
             })?;
+            let d_log = t_log.elapsed();
+            tracing::info!(
+                sessionId = %sid_str,
+                total_ms = t_activate.elapsed().as_millis() as u64,
+                info_ms = d_info.as_millis() as u64,
+                load_ms = d_load.as_millis() as u64,
+                export_ms = d_export.as_millis() as u64,
+                updates_ms = d_updates.as_millis() as u64,
+                log_ms = d_log.as_millis() as u64,
+                frames = frame_count,
+                epoch = next_epoch,
+                "activated session"
+            );
 
             // Step 6: The session is now held
             let now = std::time::SystemTime::now()
