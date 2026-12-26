@@ -203,12 +203,77 @@ pub enum RevertDir {
     TrashRestore { batch_id: String },
 }
 
+pub struct ViewerInfo {
+    pub tx: ViewerTx,
+    pub is_honk_aware: bool,
+    pub tail_blocks: Option<usize>,
+}
+
+enum HistoryCursor<'a> {
+    Log { epoch: u64, before_seq: u64 },
+    Upstream { epoch: u64, token: &'a str },
+}
+
+fn parse_history_cursor(before: &str) -> Option<HistoryCursor<'_>> {
+    let mut parts = before.splitn(3, ':');
+    let kind = parts.next()?;
+    let epoch: u64 = parts.next()?.parse().ok()?;
+    let rest = parts.next()?;
+    match kind {
+        "log" => Some(HistoryCursor::Log {
+            epoch,
+            before_seq: rest.parse().ok()?,
+        }),
+        "upstream" if !rest.is_empty() => Some(HistoryCursor::Upstream { epoch, token: rest }),
+        _ => None,
+    }
+}
+
+fn count_distinct_blocks(entries: &[crate::log::Entry]) -> usize {
+    let mut keys = HashSet::new();
+    for entry in entries {
+        let frame = entry.frame();
+        if let Some(key) = frame
+            .pointer("/params/update")
+            .and_then(honk_wire::block_key)
+        {
+            keys.insert(key);
+        }
+    }
+    keys.len()
+}
+
+fn build_history_state(
+    before_seq: Option<u64>,
+    epoch: u64,
+    upstream: &crate::log::UpstreamPageMeta,
+    loaded_blocks: usize,
+) -> honk_wire::HistoryState {
+    let before = if let Some(seq) = before_seq {
+        Some(format!("log:{epoch}:{seq}"))
+    } else if upstream.has_more {
+        upstream
+            .before
+            .as_ref()
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("upstream:{epoch}:{t}"))
+    } else {
+        None
+    };
+    honk_wire::HistoryState {
+        has_more: before.is_some(),
+        before,
+        loaded_blocks: Some(loaded_blocks),
+    }
+}
+
 pub enum SessionMsg {
     // from viewers / hub
     Attach {
         viewer_id: ViewerId,
         viewer: ViewerTx,
         after: Option<honk_wire::Cursor>,
+        tail_blocks: Option<usize>,
         load_id: Value,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
@@ -216,6 +281,13 @@ pub enum SessionMsg {
         viewer_id: ViewerId,
         viewer: ViewerTx,
         is_honk_aware: bool,
+    },
+    HistoryPage {
+        viewer_id: ViewerId,
+        viewer: ViewerTx,
+        id: Value,
+        before: String,
+        limit_blocks: usize,
     },
     Detach {
         viewer_id: ViewerId,
@@ -396,7 +468,7 @@ pub struct Session {
     pub ids: UpstreamIds,
     pub last_processed_session_id: Option<u64>,
     pub last_processed_conn_id: Option<u64>,
-    pub viewers: HashMap<ViewerId, (ViewerTx, bool)>,
+    pub viewers: HashMap<ViewerId, ViewerInfo>,
     pub pending_requests: HashMap<String, PendingSessionRequest>,
     pub pending_server_requests: Vec<crate::state::PendingRequest>,
     pub recently_resolved: HashSet<String>,
@@ -1048,6 +1120,7 @@ impl Session {
                 | SessionMsg::Steer { viewer_id, id, .. }
                 | SessionMsg::Forward { viewer_id, id, .. }
                 | SessionMsg::ModelList { viewer_id, id, .. }
+                | SessionMsg::HistoryPage { viewer_id, id, .. }
                 | SessionMsg::McpOp { viewer_id, id, .. }
                 | SessionMsg::Revert { viewer_id, id, .. } => {
                     let err_resp =
@@ -1851,6 +1924,7 @@ impl Session {
                             | SessionMsg::Steer { viewer, id, .. }
                             | SessionMsg::Forward { viewer, id, .. }
                             | SessionMsg::ModelList { viewer, id, .. }
+                            | SessionMsg::HistoryPage { viewer, id, .. }
                             | SessionMsg::McpOp { viewer, id, .. }
                             | SessionMsg::Revert { viewer, id, .. } => {
                                 let err_frame =
@@ -1918,8 +1992,8 @@ impl Session {
     }
 
     fn send_msg_to_viewer(&mut self, viewer_id: ViewerId, msg: axum::extract::ws::Message) -> bool {
-        if let Some((tx, _)) = self.viewers.get(&viewer_id) {
-            if !tx.send_frame(msg) {
+        if let Some(info) = self.viewers.get(&viewer_id) {
+            if !info.tx.send_frame(msg) {
                 self.viewers.remove(&viewer_id);
                 return false;
             }
@@ -1933,7 +2007,7 @@ impl Session {
         let legacy_vids: Vec<ViewerId> = self
             .viewers
             .iter()
-            .filter_map(|(vid, (_, is_honk))| if !*is_honk { Some(*vid) } else { None })
+            .filter_map(|(vid, info)| (!info.is_honk_aware).then_some(*vid))
             .collect();
         for vid in legacy_vids {
             self.send_to_viewer(vid, frame.clone());
@@ -2210,13 +2284,13 @@ impl Session {
                                 self.send_to_viewer(viewer_id, resp);
 
                                 if raw_extension_op && frame.get("error").is_none() {
-                                    let viewers: Vec<ViewerId> =
-                                        self.viewers
-                                            .iter()
-                                            .filter_map(|(vid, (_, is_honk_aware))| {
-                                                if *is_honk_aware { Some(*vid) } else { None }
-                                            })
-                                            .collect();
+                                    let viewers: Vec<ViewerId> = self
+                                        .viewers
+                                        .iter()
+                                        .filter_map(|(vid, info)| {
+                                            info.is_honk_aware.then_some(*vid)
+                                        })
+                                        .collect();
                                     for vid in viewers {
                                         let origin = if vid == viewer_id { "you" } else { "other" };
                                         let notif = json!({
@@ -2956,8 +3030,8 @@ impl Session {
                     }
                 }
                 Action::NotifySteerUnconsumed { viewer, message_id } => {
-                    if let Some((_, is_honk_aware)) = self.viewers.get(&viewer) {
-                        if *is_honk_aware {
+                    if let Some(info) = self.viewers.get(&viewer) {
+                        if info.is_honk_aware {
                             let notify_frame = json!({
                                 "jsonrpc": "2.0",
                                 "method": "_honk/steer_unconsumed",
@@ -3178,12 +3252,23 @@ impl Session {
                 viewer_id,
                 viewer,
                 after,
+                tail_blocks,
                 load_id,
                 reply,
             } => {
+                let tail_blocks = tail_blocks.filter(|&n| n > 0);
                 let (reset, entries) = match self.log.resume(after.as_ref()) {
                     crate::log::Resume::Reset(e) => (true, e),
                     crate::log::Resume::Delta(e) => (false, e),
+                };
+                let (entries, before_seq) = if reset {
+                    if let Some(limit) = tail_blocks {
+                        crate::log::tail_slice_turn_aligned(entries, limit)
+                    } else {
+                        (entries, None)
+                    }
+                } else {
+                    (entries, None)
                 };
                 let head = self.log.head();
 
@@ -3232,17 +3317,29 @@ impl Session {
                     load_reply_frame.to_string().into(),
                 ));
 
-                let last_error = self.listed_turn_error_json().await;
+                let mut replay_done_params = json!({
+                    "sessionId": self.sid,
+                    "epoch": head.epoch,
+                    "seq": head.seq,
+                    "running": self.turn.is_running(),
+                    "lastError": self.listed_turn_error_json().await,
+                });
+                if reset {
+                    let history = build_history_state(
+                        before_seq,
+                        head.epoch,
+                        self.log.upstream_meta(),
+                        count_distinct_blocks(entries),
+                    );
+                    if tail_blocks.is_some() || history.has_more {
+                        replay_done_params["history"] =
+                            serde_json::to_value(&history).unwrap_or(Value::Null);
+                    }
+                }
                 let replay_done_frame = json!({
                     "jsonrpc": "2.0",
                     "method": "_honk/replay_done",
-                    "params": {
-                        "sessionId": self.sid,
-                        "epoch": head.epoch,
-                        "seq": head.seq,
-                        "running": self.turn.is_running(),
-                        "lastError": last_error,
-                    }
+                    "params": replay_done_params,
                 });
                 msgs.push(axum::extract::ws::Message::Text(
                     replay_done_frame.to_string().into(),
@@ -3268,7 +3365,14 @@ impl Session {
                 };
                 let sent_ok = viewer.send_replay(batch);
                 if sent_ok {
-                    self.viewers.insert(viewer_id, (viewer, true));
+                    self.viewers.insert(
+                        viewer_id,
+                        ViewerInfo {
+                            tx: viewer,
+                            is_honk_aware: true,
+                            tail_blocks,
+                        },
+                    );
                 }
                 let _ = reply.send(sent_ok);
             }
@@ -3278,6 +3382,129 @@ impl Session {
                 is_honk_aware,
             } => {
                 self.attach_live(viewer_id, viewer, is_honk_aware);
+            }
+            SessionMsg::HistoryPage {
+                viewer_id,
+                viewer,
+                id,
+                before,
+                limit_blocks,
+            } => {
+                if matches!(self.state, ActorState::Reattaching | ActorState::Rebuilding) {
+                    self.queue_msg(
+                        viewer_id,
+                        id.clone(),
+                        SessionMsg::HistoryPage {
+                            viewer_id,
+                            viewer,
+                            id,
+                            before,
+                            limit_blocks,
+                        },
+                    );
+                    return;
+                }
+                let Some(cursor) = parse_history_cursor(&before) else {
+                    let err = crate::rpc::error(id, -32602, "invalid history cursor", None);
+                    self.send_to_viewer_or_fallback(viewer_id, &viewer, err);
+                    return;
+                };
+                let head = self.log.head();
+                let cursor_epoch = match cursor {
+                    HistoryCursor::Log { epoch, .. } | HistoryCursor::Upstream { epoch, .. } => {
+                        epoch
+                    }
+                };
+                if cursor_epoch != head.epoch {
+                    let reply = honk_wire::HistoryPageReply {
+                        frames: Vec::new(),
+                        has_more: false,
+                        next_before: None,
+                        stale: true,
+                    };
+                    let resp = crate::rpc::response(
+                        id,
+                        serde_json::to_value(reply).unwrap_or(Value::Null),
+                    );
+                    self.send_to_viewer_or_fallback(viewer_id, &viewer, resp);
+                    return;
+                }
+                match cursor {
+                    HistoryCursor::Log { before_seq, .. } => {
+                        let (slice, prev_before_seq) = crate::log::page_before_turn_aligned(
+                            self.log.entries(),
+                            before_seq,
+                            limit_blocks,
+                        );
+                        let frames: Vec<Value> = slice.iter().map(|e| e.frame()).collect();
+                        let next_before = if let Some(seq) = prev_before_seq {
+                            Some(format!("log:{}:{}", head.epoch, seq))
+                        } else if self.log.upstream_meta().has_more {
+                            self.log
+                                .upstream_meta()
+                                .before
+                                .as_ref()
+                                .filter(|t| !t.is_empty())
+                                .map(|t| format!("upstream:{}:{t}", head.epoch))
+                        } else {
+                            None
+                        };
+                        let reply = honk_wire::HistoryPageReply {
+                            frames,
+                            has_more: next_before.is_some(),
+                            next_before,
+                            stale: false,
+                        };
+                        let resp = crate::rpc::response(
+                            id,
+                            serde_json::to_value(reply).unwrap_or(Value::Null),
+                        );
+                        self.send_to_viewer_or_fallback(viewer_id, &viewer, resp);
+                    }
+                    HistoryCursor::Upstream { token, .. } => {
+                        let hub = self.hub.clone();
+                        let sid = self.sid.clone();
+                        let token = token.to_string();
+                        let epoch = head.epoch;
+                        tokio::spawn(async move {
+                            let resp = match hub
+                                .export_page(&sid, Some(limit_blocks.max(200)), Some(&token))
+                                .await
+                            {
+                                Ok(exp) => {
+                                    let frames = honk_wire::export::to_updates(&exp, &sid);
+                                    let next_before = if exp.has_more() {
+                                        exp.next_before()
+                                            .filter(|t| !t.is_empty())
+                                            .map(|t| format!("upstream:{epoch}:{t}"))
+                                    } else {
+                                        None
+                                    };
+                                    let has_more = next_before.is_some();
+                                    let reply = honk_wire::HistoryPageReply {
+                                        frames,
+                                        has_more,
+                                        next_before,
+                                        stale: false,
+                                    };
+                                    crate::rpc::response(
+                                        id,
+                                        serde_json::to_value(reply).unwrap_or(Value::Null),
+                                    )
+                                }
+                                Err(e) => crate::rpc::error(
+                                    id,
+                                    -32603,
+                                    format!("failed to load history page: {e:#}"),
+                                    None,
+                                ),
+                            };
+                            let _ = viewer.send_frame(axum::extract::ws::Message::Text(
+                                resp.to_string().into(),
+                            ));
+                        });
+                    }
+                }
             }
             SessionMsg::Detach { viewer_id } => {
                 self.viewers.remove(&viewer_id);
@@ -3550,7 +3777,7 @@ impl Session {
                     let honk_vids: Vec<ViewerId> = self
                         .viewers
                         .iter()
-                        .filter_map(|(vid, (_, is_honk))| if *is_honk { Some(*vid) } else { None })
+                        .filter_map(|(vid, info)| info.is_honk_aware.then_some(*vid))
                         .collect();
 
                     for p in pending_list {
@@ -3881,11 +4108,7 @@ impl Session {
                     let viewers: Vec<ViewerId> = self
                         .viewers
                         .iter()
-                        .filter_map(
-                            |(vid, (_, is_honk_aware))| {
-                                if *is_honk_aware { Some(*vid) } else { None }
-                            },
-                        )
+                        .filter_map(|(vid, info)| info.is_honk_aware.then_some(*vid))
                         .collect();
 
                     match &origin {
@@ -4285,9 +4508,9 @@ impl Session {
                         "sessionId": self.sid,
                     }
                 });
-                for (tx, is_honk_aware) in self.viewers.values() {
-                    if *is_honk_aware {
-                        let _ = tx.send_frame(axum::extract::ws::Message::Text(
+                for info in self.viewers.values() {
+                    if info.is_honk_aware {
+                        let _ = info.tx.send_frame(axum::extract::ws::Message::Text(
                             evicted_frame.to_string().into(),
                         ));
                     }
@@ -4507,7 +4730,14 @@ impl Session {
     fn attach_live(&mut self, viewer_id: ViewerId, viewer: ViewerTx, is_honk_aware: bool) {
         let was_present = self
             .viewers
-            .insert(viewer_id, (viewer.clone(), is_honk_aware))
+            .insert(
+                viewer_id,
+                ViewerInfo {
+                    tx: viewer.clone(),
+                    is_honk_aware,
+                    tail_blocks: None,
+                },
+            )
             .is_some();
 
         if !was_present {
@@ -4736,13 +4966,7 @@ impl Session {
         let honk_vids: Vec<ViewerId> = self
             .viewers
             .iter()
-            .filter_map(|(vid, (_, is_honk))| {
-                if *is_honk && *vid != viewer_id {
-                    Some(*vid)
-                } else {
-                    None
-                }
-            })
+            .filter_map(|(vid, info)| (info.is_honk_aware && *vid != viewer_id).then_some(*vid))
             .collect();
 
         for vid in honk_vids {
@@ -4776,7 +5000,7 @@ impl Session {
         let honk_vids: Vec<ViewerId> = self
             .viewers
             .iter()
-            .filter_map(|(vid, (_, is_honk))| if *is_honk { Some(*vid) } else { None })
+            .filter_map(|(vid, info)| info.is_honk_aware.then_some(*vid))
             .collect();
 
         for p in pending_list {
@@ -4808,8 +5032,8 @@ impl Session {
         let mut legacy_msg = None;
         let mut to_send = Vec::new();
 
-        for (vid, (_, is_honk_aware)) in &self.viewers {
-            if *is_honk_aware {
+        for (vid, info) in &self.viewers {
+            if info.is_honk_aware {
                 let msg = stamped_msg.get_or_insert_with(|| {
                     axum::extract::ws::Message::Text(stamped_frame.to_string().into())
                 });
@@ -4830,49 +5054,79 @@ impl Session {
     }
 
     async fn fan_out_reset_and_replay(&self) {
-        let head = self.log.head();
-        let reset_frame = json!({
-            "jsonrpc": "2.0",
-            "method": "_honk/reset",
-            "params": {
-                "sessionId": self.sid,
-                "epoch": head.epoch,
-            }
-        });
-        let last_error = self.listed_turn_error_json().await;
-        let replay_done_frame = json!({
-            "jsonrpc": "2.0",
-            "method": "_honk/replay_done",
-            "params": {
-                "sessionId": self.sid,
-                "epoch": head.epoch,
-                "seq": head.seq,
-                "running": self.turn.is_running(),
-                "lastError": last_error,
-            }
-        });
-
-        let mut msgs = Vec::with_capacity(self.log.entries().len() + 2);
-        msgs.push(axum::extract::ws::Message::Text(
-            reset_frame.to_string().into(),
-        ));
-        for entry in self.log.entries() {
-            msgs.push(axum::extract::ws::Message::Text(entry.raw().clone()));
+        if !self.viewers.values().any(|info| info.is_honk_aware) {
+            return;
         }
-        msgs.push(axum::extract::ws::Message::Text(
-            replay_done_frame.to_string().into(),
-        ));
+        let head = self.log.head();
+        let reset_msg = axum::extract::ws::Message::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "_honk/reset",
+                "params": {
+                    "sessionId": self.sid,
+                    "epoch": head.epoch,
+                }
+            })
+            .to_string()
+            .into(),
+        );
+        let last_error = self.listed_turn_error_json().await;
+        let all_entries = self.log.entries();
+        let upstream_meta = self.log.upstream_meta();
+        let mut built: HashMap<Option<usize>, Vec<axum::extract::ws::Message>> = HashMap::new();
 
-        for (tx, is_honk_aware) in self.viewers.values() {
-            if *is_honk_aware {
-                let batch = crate::viewer::ReplayBatch {
-                    session_id: self.sid.clone(),
-                    head: head.clone(),
-                    msgs: msgs.clone(),
-                    done_tx: None,
-                };
-                let _ = tx.send_replay(batch);
+        for info in self.viewers.values() {
+            if !info.is_honk_aware {
+                continue;
             }
+            let key = info.tail_blocks.filter(|&n| n > 0);
+            let msgs = built.entry(key).or_insert_with(|| {
+                let (entries, before_seq) = if let Some(limit) = key {
+                    crate::log::tail_slice_turn_aligned(all_entries, limit)
+                } else {
+                    (all_entries, None)
+                };
+                let mut replay_done_params = json!({
+                    "sessionId": self.sid,
+                    "epoch": head.epoch,
+                    "seq": head.seq,
+                    "running": self.turn.is_running(),
+                    "lastError": last_error,
+                });
+                let history = build_history_state(
+                    before_seq,
+                    head.epoch,
+                    upstream_meta,
+                    count_distinct_blocks(entries),
+                );
+                if key.is_some() || history.has_more {
+                    replay_done_params["history"] =
+                        serde_json::to_value(&history).unwrap_or(Value::Null);
+                }
+                let replay_done_msg = axum::extract::ws::Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "_honk/replay_done",
+                        "params": replay_done_params,
+                    })
+                    .to_string()
+                    .into(),
+                );
+                let mut v = Vec::with_capacity(entries.len() + 2);
+                v.push(reset_msg.clone());
+                for entry in entries {
+                    v.push(axum::extract::ws::Message::Text(entry.raw().clone()));
+                }
+                v.push(replay_done_msg);
+                v
+            });
+            let batch = crate::viewer::ReplayBatch {
+                session_id: self.sid.clone(),
+                head: head.clone(),
+                msgs: msgs.clone(),
+                done_tx: None,
+            };
+            let _ = info.tx.send_replay(batch);
         }
     }
 
