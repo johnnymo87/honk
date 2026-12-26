@@ -132,10 +132,22 @@ async fn run_once<W: Write>(
 
     let load_req_id = client.request("session/load", load_params).await?;
     let mut initial_replay_done = false;
+    let buffer_initial_replay = last_cursor.is_none();
+    let mut replay_buf: Vec<Value> = Vec::new();
+    let mut live_queue: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
     let was_running_before_reconnect = *had_active_run;
     let mut ended_during_replay = false;
 
-    while let Some(frame) = client.next_frame().await? {
+    loop {
+        let frame = if let Some(f) = live_queue.pop_front() {
+            f
+        } else {
+            let Some(f) = client.next_frame().await? else {
+                break;
+            };
+            f
+        };
+
         // Check for session/load response
         if frame.get("id") == Some(&json!(load_req_id)) {
             if let Some(err) = frame.get("error") {
@@ -147,6 +159,127 @@ async fn run_once<W: Write>(
             }
             // Successful session/load: reset backoff to MIN_BACKOFF immediately
             *current_backoff = MIN_BACKOFF;
+            continue;
+        }
+
+        if buffer_initial_replay && !initial_replay_done {
+            if frame.get("method").and_then(Value::as_str) == Some(honk_wire::method::REPLAY_DONE) {
+                let mut older_pages: Vec<Vec<Value>> = Vec::new();
+
+                if let Some(hist) = frame
+                    .pointer("/params/history")
+                    .and_then(|v| serde_json::from_value::<honk_wire::HistoryState>(v.clone()).ok())
+                    && hist.has_more
+                    && let Some(mut cursor) = hist.before
+                {
+                    loop {
+                        let page_req_id = client
+                            .request(
+                                honk_wire::method::HISTORY_PAGE,
+                                json!({
+                                    "sessionId": opts.session,
+                                    "before": cursor,
+                                    "limitBlocks": 500,
+                                }),
+                            )
+                            .await?;
+
+                        let page_frame = loop {
+                            let Some(next_f) = client.next_frame().await? else {
+                                return Ok(RunOutcome::Disconnected);
+                            };
+                            if next_f.get("id") == Some(&json!(load_req_id)) {
+                                if let Some(err) = next_f.get("error") {
+                                    let err_msg = err
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("unknown error");
+                                    anyhow::bail!("fatal: session/load failed: {err_msg}");
+                                }
+                                *current_backoff = MIN_BACKOFF;
+                                continue;
+                            }
+                            if next_f.get("id") == Some(&json!(page_req_id)) {
+                                break next_f;
+                            }
+                            live_queue.push_back(next_f);
+                        };
+
+                        if page_frame.get("error").is_some() {
+                            break;
+                        }
+                        let Some(reply) = page_frame.get("result").and_then(|v| {
+                            serde_json::from_value::<honk_wire::HistoryPageReply>(v.clone()).ok()
+                        }) else {
+                            break;
+                        };
+                        if reply.stale {
+                            break;
+                        }
+                        older_pages.push(reply.frames);
+                        if reply.has_more
+                            && let Some(next_cursor) = reply.next_before
+                            && next_cursor != cursor
+                        {
+                            cursor = next_cursor;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                // Flush in chronological order: leading _honk/reset (if any), then older pages
+                // (oldest first), then buffered tail replay frames, then _honk/replay_done.
+                let mut replay_iter = replay_buf.drain(..).peekable();
+                if replay_iter
+                    .peek()
+                    .and_then(|f| f.get("method").and_then(Value::as_str))
+                    == Some(honk_wire::method::RESET)
+                    && let Some(reset_frame) = replay_iter.next()
+                {
+                    renderer.handle_frame(&reset_frame, out)?;
+                }
+                for page in older_pages.into_iter().rev() {
+                    for f in page {
+                        renderer.handle_frame(&f, out)?;
+                    }
+                }
+                for f in replay_iter {
+                    renderer.handle_frame(&f, out)?;
+                }
+                renderer.handle_frame(&frame, out)?;
+
+                if let (Some(epoch), Some(seq)) = (
+                    frame.pointer("/params/epoch").and_then(Value::as_u64),
+                    frame.pointer("/params/seq").and_then(Value::as_u64),
+                ) {
+                    *last_cursor = Some(Cursor { epoch, seq });
+                }
+                initial_replay_done = true;
+
+                if ended_during_replay && opts.exit_on_turn_end {
+                    return Ok(RunOutcome::TurnEnded);
+                }
+                continue;
+            }
+
+            if let Some(u) = frame.pointer("/params/update")
+                && let Some(rs) = honk_wire::run_state(u)
+            {
+                match rs {
+                    Some(_run_id) => {
+                        *had_active_run = true;
+                    }
+                    None => {
+                        if was_running_before_reconnect && *had_active_run {
+                            ended_during_replay = true;
+                        }
+                        *had_active_run = false;
+                    }
+                }
+            }
+            replay_buf.push(frame);
+            continue;
         }
 
         // Track cursor

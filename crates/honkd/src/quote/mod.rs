@@ -473,7 +473,10 @@ fn pick_needs_older(blocks: &[turns::Block], pick: &Pick) -> bool {
                 < 2
         }
         Pick::Last { n } => count_complete_eligible_turns(blocks) < *n,
-        Pick::After { id, .. } => !blocks.iter().any(|b| b.id == *id),
+        Pick::After { id, inclusive } => match blocks.iter().rposition(|b| b.id == *id) {
+            None => true,
+            Some(pos) => *inclusive && !blocks[..pos].iter().any(|b| b.kind == turns::Kind::User),
+        },
     }
 }
 
@@ -1485,7 +1488,7 @@ mod tests {
         assert!(!pick_needs_older(&blocks, &Pick::Last { n: 2 }));
         assert!(pick_needs_older(&blocks, &Pick::Last { n: 3 }));
 
-        // After { id } stops when the anchor block id is present.
+        // After { id } stops when the anchor block id is present (and for inclusive, has a preceding user block).
         assert!(!pick_needs_older(
             &blocks,
             &Pick::After {
@@ -1493,10 +1496,34 @@ mod tests {
                 inclusive: false
             }
         ));
+        assert!(!pick_needs_older(
+            &blocks,
+            &Pick::After {
+                id: "a_4".into(),
+                inclusive: true
+            }
+        ));
         assert!(pick_needs_older(
             &blocks,
             &Pick::After {
                 id: "a_missing".into(),
+                inclusive: false
+            }
+        ));
+        // Mid-turn tail starting on an assistant block: inclusive needs the preceding user prompt,
+        // whereas exclusive starts at the next turn and does not.
+        let orphan_anchor = vec![ast("tail_first", 99), human.clone(), ast("later", 100)];
+        assert!(pick_needs_older(
+            &orphan_anchor,
+            &Pick::After {
+                id: "a_99".into(),
+                inclusive: true
+            }
+        ));
+        assert!(!pick_needs_older(
+            &orphan_anchor,
+            &Pick::After {
+                id: "a_99".into(),
                 inclusive: false
             }
         ));
