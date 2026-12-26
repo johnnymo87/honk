@@ -597,6 +597,13 @@ async fn export_prompt_lookup(
     let mut exp = hub
         .export_tail(sid, crate::hub::INITIAL_EXPORT_MESSAGES)
         .await?;
+    if exp.has_more() && exp.client_prompt_count().is_none() {
+        drop(exp);
+        exp = hub.export(sid).await?;
+        let prompts = honk_wire::export::client_prompts(&exp);
+        let total = prompts.len();
+        return Ok((prompts, total, 0));
+    }
     let tail_prompts = honk_wire::export::client_prompts(&exp);
     let total_prompts = exp.client_prompt_count().unwrap_or(tail_prompts.len());
     let base_idx = total_prompts.saturating_sub(tail_prompts.len());
@@ -3324,7 +3331,7 @@ impl Session {
                     "running": self.turn.is_running(),
                     "lastError": self.listed_turn_error_json().await,
                 });
-                if reset {
+                if reset && (tail_blocks.is_some() || self.log.upstream_meta().has_more) {
                     let history = build_history_state(
                         before_seq,
                         head.epoch,
@@ -5093,15 +5100,17 @@ impl Session {
                     "running": self.turn.is_running(),
                     "lastError": last_error,
                 });
-                let history = build_history_state(
-                    before_seq,
-                    head.epoch,
-                    upstream_meta,
-                    count_distinct_blocks(entries),
-                );
-                if key.is_some() || history.has_more {
-                    replay_done_params["history"] =
-                        serde_json::to_value(&history).unwrap_or(Value::Null);
+                if key.is_some() || upstream_meta.has_more {
+                    let history = build_history_state(
+                        before_seq,
+                        head.epoch,
+                        upstream_meta,
+                        count_distinct_blocks(entries),
+                    );
+                    if key.is_some() || history.has_more {
+                        replay_done_params["history"] =
+                            serde_json::to_value(&history).unwrap_or(Value::Null);
+                    }
                 }
                 let replay_done_msg = axum::extract::ws::Message::Text(
                     json!({

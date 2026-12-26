@@ -1736,12 +1736,15 @@ impl App {
                 has_more,
                 next_before,
                 stale,
+                requested_before,
                 kind,
             } => {
                 if stale {
                     self.history_loading = false;
-                    self.history_has_more = false;
-                    self.history_before = None;
+                    if self.history_before.as_deref() == Some(requested_before.as_str()) {
+                        self.history_has_more = false;
+                        self.history_before = None;
+                    }
                 } else {
                     let added = self.transcript.prepend_frames(&frames);
                     self.viewport.on_blocks_prepended(added);
@@ -1757,11 +1760,14 @@ impl App {
                     }
                 }
             }
-            UiEvent::HistoryLoadFailed(msg) => {
-                self.history_loading = false;
-                self.dump_loading = false;
+            UiEvent::HistoryLoadFailed { message, is_dump } => {
+                if is_dump {
+                    self.dump_loading = false;
+                } else {
+                    self.history_loading = false;
+                }
                 self.transcript
-                    .apply_notice(Notice::warning(format!("history: {msg}")));
+                    .apply_notice(Notice::warning(format!("history: {message}")));
             }
             UiEvent::DumpFullHistoryReady(older_frames) => {
                 self.dump_loading = false;
@@ -5752,6 +5758,7 @@ mod tests {
             has_more: false,
             next_before: None,
             stale: false,
+            requested_before: "cur-10".into(),
             kind: HistoryLoadKind::JumpTop,
         });
         assert!(!app.history_loading);

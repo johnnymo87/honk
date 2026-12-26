@@ -2609,6 +2609,102 @@ async fn test_driver_session_info_terminates_on_repeated_cursor() {
     let _ = server_task.await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_driver_dump_stale_emits_history_load_failed() {
+    let (url, server_task) = fake_ws_server(|listener| {
+        Box::pin(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws =
+                tokio_tungstenite::accept_hdr_async(tcp, |_req: &Request, resp: Response| Ok(resp))
+                    .await
+                    .unwrap();
+
+            // 1. initialize
+            let msg = ws.next().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({ "jsonrpc": "2.0", "id": v["id"], "result": { "protocolVersion": 1 } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 2. session/load
+            let msg = ws.next().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            ws.send(Message::Text(
+                json!({ "jsonrpc": "2.0", "id": v["id"], "result": { "sessionId": "target-ses" } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 3. Respond stale: true to _honk/history/page, ignoring other startup requests.
+            while let Some(Ok(msg)) = ws.next().await {
+                let Ok(text) = msg.to_text() else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(text) else {
+                    continue;
+                };
+                if v["method"] == "_honk/history/page" {
+                    ws.send(Message::Text(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": v["id"],
+                            "result": {
+                                "frames": [],
+                                "hasMore": false,
+                                "nextBefore": null,
+                                "stale": true
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    break;
+                }
+            }
+        })
+    })
+    .await;
+
+    let opts = DriverOpts::new(url, "secret", Target::Attach("target-ses".to_string()));
+    let (handle, mut rx) = start(opts).await.expect("start driver");
+    handle
+        .send(UiCommand::DumpFullHistory {
+            before: "log:1:10".into(),
+        })
+        .expect("send DumpFullHistory");
+
+    let mut failed_is_dump = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            Ok(Some(UiEvent::DumpFullHistoryReady(_))) => {
+                panic!("stale :dump must not emit DumpFullHistoryReady");
+            }
+            Ok(Some(UiEvent::HistoryLoadFailed { message, is_dump })) => {
+                assert!(
+                    message.contains("retry :dump"),
+                    "unexpected message: {message}"
+                );
+                failed_is_dump = Some(is_dump);
+                break;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+
+    assert_eq!(failed_is_dump, Some(true));
+    let _ = handle.send(UiCommand::Shutdown);
+    let _ = server_task.await;
+}
+
 /// Drives `Target::New` with a pigeon configured and returns the session id
 /// and the first pigeon-related notice, failing on any fatal event.
 async fn new_session_pigeon_notice(

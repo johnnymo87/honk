@@ -178,7 +178,8 @@ impl Transcript {
     }
 
     /// Prepend older `session/update` frames ahead of existing blocks, skipping any
-    /// block keys already present. Rebuilds `block_indices` and invalidates prefix sums
+    /// block keys already present (except backfilling missing metadata on split
+    /// `BlockKind::Tool` blocks). Rebuilds `block_indices` and invalidates prefix sums
     /// while preserving existing `layout_cache` entries (keyed by `BlockKey`).
     /// Returns the number of newly prepended blocks.
     pub fn prepend_frames(&mut self, frames: &[Value]) -> usize {
@@ -194,19 +195,34 @@ impl Transcript {
             }
         }
 
-        let mut older_blocks: Vec<Block> = tmp
-            .blocks
-            .into_iter()
-            .filter(|b| !self.block_indices.contains_key(&b.key))
-            .collect();
+        let mut older_blocks = Vec::new();
+        let mut merged_existing = false;
+        for b in tmp.blocks {
+            if let Some(&existing_idx) = self.block_indices.get(&b.key) {
+                if b.kind == BlockKind::Tool
+                    && self.blocks[existing_idx].kind == BlockKind::Tool
+                    && merge_older_tool_metadata(&mut self.blocks[existing_idx], b)
+                {
+                    merged_existing = true;
+                }
+                continue;
+            }
+            older_blocks.push(b);
+        }
 
         if older_blocks.is_empty() {
+            if merged_existing {
+                self.cached_prefix_sums = None;
+            }
             return 0;
         }
 
         let added = older_blocks.len();
         older_blocks.append(&mut self.blocks);
         self.blocks = older_blocks;
+        if added < self.blocks.len() {
+            self.blocks[added].revision += 1;
+        }
 
         self.block_indices.clear();
         for (idx, b) in self.blocks.iter().enumerate() {
@@ -216,8 +232,9 @@ impl Transcript {
         added
     }
 
-    /// Render markdown for `older_frames` (deduplicated against currently loaded blocks)
-    /// concatenated before `self.to_markdown()`, without mutating `self`.
+    /// Render markdown for `older_frames` (deduplicated against currently loaded blocks,
+    /// merging split `BlockKind::Tool` metadata into the loaded half) concatenated before
+    /// `self.to_markdown()`, without mutating `self`.
     pub fn to_markdown_with_older(&self, older_frames: &[Value]) -> String {
         if older_frames.is_empty() {
             return self.to_markdown();
@@ -232,10 +249,24 @@ impl Transcript {
                 tmp.apply_frame(frame);
             }
         }
-        tmp.blocks
-            .retain(|b| !self.block_indices.contains_key(&b.key));
+        let mut current_blocks: Option<Vec<Block>> = None;
+        let mut older_blocks = Vec::new();
+        for b in tmp.blocks {
+            if let Some(&existing_idx) = self.block_indices.get(&b.key) {
+                if b.kind == BlockKind::Tool && self.blocks[existing_idx].kind == BlockKind::Tool {
+                    let blocks = current_blocks.get_or_insert_with(|| self.blocks.clone());
+                    merge_older_tool_metadata(&mut blocks[existing_idx], b);
+                }
+                continue;
+            }
+            older_blocks.push(b);
+        }
+        tmp.blocks = older_blocks;
         let older_md = tmp.to_markdown();
-        let current_md = self.to_markdown();
+        let current_md = match current_blocks {
+            Some(blocks) => render_blocks_markdown(&blocks),
+            None => self.to_markdown(),
+        };
         match (older_md.is_empty(), current_md.is_empty()) {
             (true, _) => current_md,
             (false, true) => older_md,
@@ -717,68 +748,7 @@ impl Transcript {
     }
 
     pub fn to_markdown(&self) -> String {
-        let mut out = String::new();
-        for (i, b) in self.blocks.iter().enumerate() {
-            match b.kind {
-                BlockKind::User => {
-                    let is_dup = i > 0
-                        && self.blocks[i - 1].kind == BlockKind::User
-                        && self.blocks[i - 1].text == b.text;
-                    if is_dup {
-                        continue;
-                    }
-                    let mut count = 1;
-                    while i + count < self.blocks.len()
-                        && self.blocks[i + count].kind == BlockKind::User
-                        && self.blocks[i + count].text == b.text
-                    {
-                        count += 1;
-                    }
-                    if count > 1 {
-                        out.push_str(&format!("## User (×{count})\n\n"));
-                    } else {
-                        out.push_str("## User\n\n");
-                    }
-                    out.push_str(&b.text);
-                    if !b.text.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    out.push('\n');
-                }
-                BlockKind::Assistant => {
-                    out.push_str("## Assistant\n\n");
-                    out.push_str(&b.text);
-                    if !b.text.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    out.push('\n');
-                }
-                BlockKind::Thought => {
-                    out.push_str("> Thought:\n");
-                    for l in b.text.lines() {
-                        out.push_str(&format!("> {}\n", l));
-                    }
-                    out.push('\n');
-                }
-                BlockKind::Tool => {
-                    out.push_str(&format!("### Tool: {} ({})\n\n", b.title, b.status));
-                    if !b.input_text.is_empty() {
-                        out.push_str("**Input:**\n```\n");
-                        out.push_str(&b.input_text);
-                        out.push_str("\n```\n\n");
-                    }
-                    if !b.output_text.is_empty() {
-                        out.push_str("**Output:**\n```\n");
-                        out.push_str(&b.output_text);
-                        out.push_str("\n```\n\n");
-                    }
-                }
-                BlockKind::Notice => {
-                    out.push_str(&format!("> [honk] {}\n\n", b.text));
-                }
-            }
-        }
-        out
+        render_blocks_markdown(&self.blocks)
     }
 
     pub fn last_assistant_text(&self) -> Option<&str> {
@@ -1527,6 +1497,94 @@ fn wrap_line_with_indent_and_links(
     }
 
     result
+}
+
+fn merge_older_tool_metadata(existing: &mut Block, older: Block) -> bool {
+    let mut changed = false;
+    if existing.title.is_empty() && !older.title.is_empty() {
+        existing.title = older.title;
+        changed = true;
+    }
+    if existing.input_text.is_empty() && !older.input_text.is_empty() {
+        existing.input_text = older.input_text;
+        changed = true;
+    }
+    if existing.tool_kind.is_none() && older.tool_kind.is_some() {
+        existing.tool_kind = older.tool_kind;
+        changed = true;
+    }
+    if existing.created.is_none() && older.created.is_some() {
+        existing.created = older.created;
+        changed = true;
+    }
+    if changed {
+        existing.revision += 1;
+    }
+    changed
+}
+
+fn render_blocks_markdown(blocks: &[Block]) -> String {
+    let mut out = String::new();
+    for (i, b) in blocks.iter().enumerate() {
+        match b.kind {
+            BlockKind::User => {
+                let is_dup =
+                    i > 0 && blocks[i - 1].kind == BlockKind::User && blocks[i - 1].text == b.text;
+                if is_dup {
+                    continue;
+                }
+                let mut count = 1;
+                while i + count < blocks.len()
+                    && blocks[i + count].kind == BlockKind::User
+                    && blocks[i + count].text == b.text
+                {
+                    count += 1;
+                }
+                if count > 1 {
+                    out.push_str(&format!("## User (×{count})\n\n"));
+                } else {
+                    out.push_str("## User\n\n");
+                }
+                out.push_str(&b.text);
+                if !b.text.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+            BlockKind::Assistant => {
+                out.push_str("## Assistant\n\n");
+                out.push_str(&b.text);
+                if !b.text.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+            BlockKind::Thought => {
+                out.push_str("> Thought:\n");
+                for l in b.text.lines() {
+                    out.push_str(&format!("> {}\n", l));
+                }
+                out.push('\n');
+            }
+            BlockKind::Tool => {
+                out.push_str(&format!("### Tool: {} ({})\n\n", b.title, b.status));
+                if !b.input_text.is_empty() {
+                    out.push_str("**Input:**\n```\n");
+                    out.push_str(&b.input_text);
+                    out.push_str("\n```\n\n");
+                }
+                if !b.output_text.is_empty() {
+                    out.push_str("**Output:**\n```\n");
+                    out.push_str(&b.output_text);
+                    out.push_str("\n```\n\n");
+                }
+            }
+            BlockKind::Notice => {
+                out.push_str(&format!("> [honk] {}\n\n", b.text));
+            }
+        }
+    }
+    out
 }
 
 fn needs_separator(prev_kind: BlockKind, curr_kind: BlockKind) -> bool {
@@ -5243,5 +5301,102 @@ mod tests {
         let new_pos = md.find("new q").unwrap();
         assert!(old_pos < new_pos);
         assert!(!md.contains("dup q"));
+    }
+
+    #[test]
+    fn test_split_tool_call_merges_on_prepend_and_to_markdown_with_older() {
+        let older_call = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-split",
+                    "title": "shell",
+                    "rawInput": {"command": "echo hi"},
+                    "_meta": {"goose": {"created": 1700000123}}
+                }
+            }
+        });
+        let tail_update = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-split",
+                    "status": "completed",
+                    "content": [{"type": "content", "content": {"type": "text", "text": "hi"}}]
+                }
+            }
+        });
+
+        let mut t = Transcript::new();
+        t.apply_frame(&tail_update);
+        assert_eq!(t.blocks.len(), 1);
+        assert!(t.blocks[0].title.is_empty());
+        assert!(t.blocks[0].input_text.is_empty());
+        assert_eq!(t.blocks[0].created, None);
+        let rev_before = t.blocks[0].revision;
+
+        // to_markdown_with_older must merge metadata without mutating `self`.
+        let md = t.to_markdown_with_older(std::slice::from_ref(&older_call));
+        assert!(
+            md.contains("shell"),
+            "expected tool title in markdown:\n{md}"
+        );
+        assert!(md.contains("echo hi"), "expected input in markdown:\n{md}");
+        assert!(
+            md.contains("completed"),
+            "expected status in markdown:\n{md}"
+        );
+        assert!(md.contains("hi"), "expected output in markdown:\n{md}");
+        assert_eq!(md.matches("### Tool:").count(), 1);
+        assert!(t.blocks[0].title.is_empty(), "must not mutate transcript");
+
+        // prepend_frames merges metadata into existing tool block and bumps revision.
+        let added = t.prepend_frames(std::slice::from_ref(&older_call));
+        assert_eq!(added, 0);
+        assert_eq!(t.blocks.len(), 1);
+        assert!(t.blocks[0].title.starts_with("shell"));
+        assert!(t.blocks[0].input_text.contains("echo hi"));
+        assert_eq!(t.blocks[0].created, Some(1700000123));
+        assert!(t.blocks[0].revision > rev_before);
+
+        // tool_kind backfill works via merge_older_tool_metadata as well.
+        let mut existing = t.blocks[0].clone();
+        existing.tool_kind = None;
+        let mut older_blk = existing.clone();
+        older_blk.tool_kind = Some("execute".into());
+        assert!(merge_older_tool_metadata(&mut existing, older_blk));
+        assert_eq!(existing.tool_kind.as_deref(), Some("execute"));
+    }
+
+    #[test]
+    fn test_prepend_frames_bumps_old_first_block_revision_for_separator() {
+        let mut t = Transcript::new();
+        t.apply_frame(&make_chunk_frame("agent_message_chunk", "a2", "tail reply"));
+        // Prime layout cache while a2 is at index 0 (no leading separator).
+        let (lines_before, _) = t.render_block_with_links(0, 80);
+        assert!(
+            !lines_before[0].to_string().is_empty(),
+            "block at index 0 should have no leading separator"
+        );
+        let rev_before = t.blocks[0].revision;
+
+        let older = vec![make_chunk_frame("user_message_chunk", "u1", "older prompt")];
+        let added = t.prepend_frames(&older);
+        assert_eq!(added, 1);
+        assert!(
+            t.blocks[1].revision > rev_before,
+            "old first block revision must bump on prepend"
+        );
+
+        let (lines_after, _) = t.render_block_with_links(1, 80);
+        assert!(
+            lines_after[0].to_string().is_empty(),
+            "old first block must re-render with leading separator line, got {:?}",
+            lines_after
+        );
     }
 }
