@@ -176,6 +176,8 @@ struct FakeGooseInner {
     export_delay: Mutex<Option<Duration>>,
     export_error: Mutex<Option<String>>,
     export_calls: AtomicUsize,
+    export_requests: Mutex<Vec<Value>>,
+    paged_export_version: Mutex<Option<u64>>,
     run_announcement_delay: Mutex<Option<Duration>>,
     export_commit_delay: Mutex<Option<Duration>>,
     session_info_error: Mutex<Option<(i64, String)>>,
@@ -268,6 +270,8 @@ impl FakeGoose {
             export_delay: Mutex::new(None),
             export_error: Mutex::new(None),
             export_calls: AtomicUsize::new(0),
+            export_requests: Mutex::new(Vec::new()),
+            paged_export_version: Mutex::new(None),
             run_announcement_delay: Mutex::new(None),
             export_commit_delay: Mutex::new(None),
             session_info_error: Mutex::new(None),
@@ -462,6 +466,14 @@ impl FakeGoose {
 
     pub fn export_calls(&self) -> usize {
         self.state.export_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn set_paged_export_version(&self, v: Option<u64>) {
+        *self.state.paged_export_version.lock().unwrap() = v;
+    }
+
+    pub fn export_requests(&self) -> Vec<Value> {
+        self.state.export_requests.lock().unwrap().clone()
     }
 
     pub fn set_keepalive_interval(&self, interval: Duration) {
@@ -887,10 +899,32 @@ async fn handle_post(
         let mut agent_caps = json!({
             "loadSession": true
         });
+        let mut goose_meta = serde_json::Map::new();
         if let Some(v) = *state.conversation_trash_version.lock().unwrap() {
+            goose_meta.insert("conversationTrash".to_string(), json!(v));
+        }
+        let paged_export_version = *state.paged_export_version.lock().unwrap();
+        if let Some(v) = paged_export_version {
+            goose_meta.insert("pagedExport".to_string(), json!(v));
+        }
+        if !goose_meta.is_empty() {
             agent_caps["_meta"] = json!({
+                "goose": Value::Object(goose_meta)
+            });
+        }
+
+        let mut result = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": agent_caps,
+            "serverInfo": {
+                "name": "fake-goose",
+                "version": "1.54.0"
+            }
+        });
+        if let Some(v) = paged_export_version {
+            result["_meta"] = json!({
                 "goose": {
-                    "conversationTrash": v
+                    "pagedExport": v
                 }
             });
         }
@@ -898,14 +932,7 @@ async fn handle_post(
         let resp_json = json!({
             "jsonrpc": "2.0",
             "id": req_id.unwrap_or(json!(1)),
-            "result": {
-                "protocolVersion": 1,
-                "agentCapabilities": agent_caps,
-                "serverInfo": {
-                    "name": "fake-goose",
-                    "version": "1.54.0"
-                }
-            }
+            "result": result
         });
 
         return Response::builder()
@@ -1229,12 +1256,16 @@ async fn handle_post(
         }
         Some("_goose/unstable/session/export") => {
             state.export_calls.fetch_add(1, Ordering::SeqCst);
+            let params = frame.get("params").cloned().unwrap_or(Value::Null);
+            state.export_requests.lock().unwrap().push(params.clone());
+
             let delay_opt = *state.export_delay.lock().unwrap();
             if let Some(d) = delay_opt {
                 tokio::time::sleep(d).await;
             }
 
             let err_opt = state.export_error.lock().unwrap().clone();
+            let paged_version = *state.paged_export_version.lock().unwrap();
             let export_val = target_session
                 .as_ref()
                 .and_then(|sid| state.export_data.lock().unwrap().get(sid).cloned())
@@ -1253,6 +1284,61 @@ async fn handle_post(
                             "message": msg
                         }
                     })
+                } else if paged_version.is_some_and(|v| v >= 1)
+                    && let Some(limit_u64) = params.get("limit").and_then(Value::as_u64)
+                    && limit_u64 >= 1
+                {
+                    let conv = export_val
+                        .get("conversation")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let total = conv.len();
+                    let before_opt = params.get("before");
+                    let parsed_before: Result<Option<usize>, ()> = match before_opt {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(b)) => match b.parse::<usize>() {
+                            Ok(idx) if idx <= total => Ok(Some(idx)),
+                            _ => Err(()),
+                        },
+                        Some(_) => Err(()),
+                    };
+                    match parsed_before {
+                        Err(()) => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32602,
+                                "message": "invalid before cursor"
+                            }
+                        }),
+                        Ok(before_idx) => {
+                            let end = before_idx.unwrap_or(total);
+                            let limit = usize::try_from(limit_u64).unwrap_or(usize::MAX);
+                            let start = end.saturating_sub(limit);
+                            let mut page_val = export_val.clone();
+                            page_val["conversation"] = Value::Array(conv[start..end].to_vec());
+                            let has_more = start > 0;
+                            let next_before = has_more.then(|| start.to_string());
+                            let mut result = json!({
+                                "data": page_val.to_string(),
+                                "hasMore": has_more,
+                                "totalMessages": total,
+                            });
+                            if let Some(nb) = next_before {
+                                result["nextBefore"] = Value::String(nb);
+                            }
+                            if before_idx.is_none() {
+                                result["clientPromptCount"] =
+                                    json!(honk_wire::export::client_prompts(&export_val).len());
+                            }
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": result
+                            })
+                        }
+                    }
                 } else {
                     json!({
                         "jsonrpc": "2.0",

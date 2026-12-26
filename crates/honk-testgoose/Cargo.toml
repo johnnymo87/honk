@@ -12,6 +12,7 @@ axum = "0.8.9"
 bytes.workspace = true
 futures.workspace = true
 honk-upstream = { path = "../honk-upstream" }
+honk-wire = { path = "../honk-wire" }
 libc = "0.2.190"
 reqwest.workspace = true
 serde.workspace = true

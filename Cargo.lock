@@ -958,6 +958,7 @@ dependencies = [
  "bytes",
  "futures",
  "honk-upstream",
+ "honk-wire",
  "libc",
  "reqwest",
  "serde",
