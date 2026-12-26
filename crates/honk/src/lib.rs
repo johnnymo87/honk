@@ -2,6 +2,7 @@ pub mod chat;
 pub mod client;
 pub mod conn;
 pub mod launch;
+pub mod model_hold;
 pub mod octags;
 pub mod pigeon;
 pub mod render;

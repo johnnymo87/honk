@@ -48,6 +48,9 @@ pub struct DriverOpts {
     pub no_swarm: bool,
     /// When set, the initial model to set after session/new.
     pub model: Option<String>,
+    /// When set alongside `model`, best-effort `model-switch pin` after the
+    /// initial model is applied so the fleet model switch does not move it.
+    pub model_hold: Option<crate::model_hold::ModelHoldSettings>,
     /// When set, the directory to store/load recent models in.
     pub recent_dir: Option<PathBuf>,
 }
@@ -65,6 +68,7 @@ impl DriverOpts {
             tag: None,
             no_swarm: false,
             model: None,
+            model_hold: None,
             recent_dir: None,
         }
     }
@@ -123,6 +127,26 @@ fn spawn_tagging(
         .await
         {
             let _ = ui_tx.send(UiEvent::Notice(notice));
+        }
+        *unconfirmed.lock().unwrap() = None;
+    })
+}
+
+/// Pins an explicitly chosen `--model` in `model-switch` in the background so
+/// the fleet model switch does not move the session. Silent on success and for
+/// off-pair models; emits a non-fatal warning on failure.
+fn spawn_model_hold(
+    settings: crate::model_hold::ModelHoldSettings,
+    goose_session_id: String,
+    model: String,
+    unconfirmed: UnconfirmedCell,
+    ui_tx: mpsc::UnboundedSender<UiEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Err(why) = crate::model_hold::pin_model(&settings, &goose_session_id, &model).await {
+            let _ = ui_tx.send(UiEvent::Notice(Notice::warning(format!(
+                "model: not pinned (model-switch pin: {why}); the fleet model switch may move it"
+            ))));
         }
         *unconfirmed.lock().unwrap() = None;
     })
@@ -1018,6 +1042,24 @@ async fn run_driver(
                                     let res = frame.get("result").cloned().unwrap_or(Value::Null);
                                     model_config_options = Some(res);
                                     record_recent_model(opts.recent_dir.as_deref(), &target_model);
+                                    if let Some(settings) = opts.model_hold.clone()
+                                        && let Some(choice) =
+                                            crate::model_hold::fleet_pair_choice(&target_model)
+                                    {
+                                        let unconfirmed_text = format!(
+                                            "model: pinning {session_id} to {choice} was not confirmed before exit; run `model-switch pin goose:{session_id} {choice}` if needed"
+                                        );
+                                        let unconfirmed =
+                                            Arc::new(std::sync::Mutex::new(Some(unconfirmed_text)));
+                                        let task = spawn_model_hold(
+                                            settings,
+                                            session_id.to_string(),
+                                            target_model.clone(),
+                                            unconfirmed.clone(),
+                                            ui_tx.clone(),
+                                        );
+                                        background.lock().unwrap().push((unconfirmed, task));
+                                    }
                                 }
                             }
                             Ok(Err(e)) => {

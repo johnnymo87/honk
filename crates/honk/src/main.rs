@@ -782,6 +782,9 @@ async fn main() -> anyhow::Result<()> {
             opts.tag = tag;
             opts.no_swarm = args.no_swarm;
             opts.model = args.model.map(|m| m.trim().to_string());
+            if args.new && opts.model.is_some() {
+                opts.model_hold = honk::model_hold::resolve_settings();
+            }
             let (handle, ui_rx) = honk::chat::driver::start(opts).await?;
             let mut app = honk::tui::App::new(session_id, handle.cmd_tx());
             app.trim_backend = trim_backend;
