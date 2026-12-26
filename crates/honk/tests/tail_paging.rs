@@ -264,3 +264,232 @@ async fn tail_text_only_pages_full_history() {
         "reply TURN_000reply TURN_100reply TURN_200reply TURN_LIVE"
     );
 }
+
+#[tokio::test]
+async fn tail_disconnect_during_paging_does_not_exit_while_later_run_is_active() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        // Connection 1: sends replay with finished run r1 + active run r2, then drops on HISTORY_PAGE.
+        // Connection 2: succeeds paging, then streams the rest of r2 and ends r2.
+        for attempt in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let msg: Value = serde_json::from_str(&txt).unwrap();
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "_meta": {
+                                    "honk": {
+                                        "protocol": honk_wire::PROTOCOL,
+                                        "features": [honk_wire::FEATURE_HISTORY_PAGING]
+                                    }
+                                }
+                            }
+                        });
+                        ws.send(Message::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    "session/load" => {
+                        let frames = vec![
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": honk_wire::method::RESET,
+                                "params": { "sessionId": "s1", "epoch": 1 }
+                            }),
+                            run_state_frame(Some("r1"), 1_798_200_100),
+                            user_frame("u1", "turn 1", 1_798_200_100),
+                            agent_frame("a1", "reply 1", 1_798_200_101),
+                            run_state_frame(None, 1_798_200_102),
+                            run_state_frame(Some("r2"), 1_798_200_200),
+                            user_frame("u2", "turn 2", 1_798_200_200),
+                            agent_frame("a2", "reply 2 partial ", 1_798_200_201),
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": honk_wire::method::REPLAY_DONE,
+                                "params": {
+                                    "sessionId": "s1",
+                                    "epoch": 1,
+                                    "seq": 20,
+                                    "running": true,
+                                    "lastError": null,
+                                    "history": {
+                                        "hasMore": true,
+                                        "before": "upstream:1:c1",
+                                        "loadedBlocks": 4
+                                    }
+                                }
+                            }),
+                        ];
+                        for f in frames {
+                            ws.send(Message::Text(f.to_string().into())).await.unwrap();
+                        }
+                    }
+                    honk_wire::method::HISTORY_PAGE => {
+                        if attempt == 0 {
+                            // Drop connection mid-paging!
+                            break;
+                        }
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "frames": [
+                                    user_frame("u0", "turn 0", 1_798_200_000),
+                                    agent_frame("a0", "reply 0", 1_798_200_001),
+                                ],
+                                "hasMore": false,
+                                "stale": false
+                            }
+                        });
+                        ws.send(Message::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
+                        // Now finish run r2 live
+                        for f in [
+                            agent_frame("a2", "and final!", 1_798_200_205),
+                            run_state_frame(None, 1_798_200_206),
+                        ] {
+                            ws.send(Message::Text(f.to_string().into())).await.unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let buf = SharedBuf::default();
+    let opts = TailOpts {
+        url: format!("ws://{addr}/acp"),
+        secret: "test-secret".into(),
+        session: "s1".into(),
+        text_only: true,
+        thoughts: false,
+        exit_on_turn_end: true,
+    };
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tail::run(opts, buf.clone()),
+    )
+    .await
+    .expect("tail should finish after r2 ends")
+    .expect("tail ok");
+
+    assert_eq!(buf.as_string(), "reply 0reply 1reply 2 partial and final!");
+}
+
+#[tokio::test]
+async fn tail_page_error_flushes_available_history_and_continues() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Text(txt))) = ws.next().await {
+            let msg: Value = serde_json::from_str(&txt).unwrap();
+            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "initialize" => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "_meta": {
+                                "honk": {
+                                    "protocol": honk_wire::PROTOCOL,
+                                    "features": [honk_wire::FEATURE_HISTORY_PAGING]
+                                }
+                            }
+                        }
+                    });
+                    ws.send(Message::Text(resp.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                "session/load" => {
+                    for f in [
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": honk_wire::method::RESET,
+                            "params": { "sessionId": "s1", "epoch": 1 }
+                        }),
+                        user_frame("u200", "prompt 200", 1_798_200_200),
+                        agent_frame("a200", "reply 200", 1_798_200_205),
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": honk_wire::method::REPLAY_DONE,
+                            "params": {
+                                "sessionId": "s1",
+                                "epoch": 1,
+                                "seq": 10,
+                                "running": true,
+                                "lastError": null,
+                                "history": {
+                                    "hasMore": true,
+                                    "before": "upstream:1:c1",
+                                    "loadedBlocks": 2
+                                }
+                            }
+                        }),
+                    ] {
+                        ws.send(Message::Text(f.to_string().into())).await.unwrap();
+                    }
+                }
+                honk_wire::method::HISTORY_PAGE => {
+                    let err_resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32002, "message": "upstream export timed out" }
+                    });
+                    ws.send(Message::Text(err_resp.to_string().into()))
+                        .await
+                        .unwrap();
+                    for f in [
+                        run_state_frame(Some("r_live"), 1_798_200_300),
+                        agent_frame("a300", "reply LIVE", 1_798_200_305),
+                        run_state_frame(None, 1_798_200_306),
+                    ] {
+                        ws.send(Message::Text(f.to_string().into())).await.unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let buf = SharedBuf::default();
+    let opts = TailOpts {
+        url: format!("ws://{addr}/acp"),
+        secret: "test-secret".into(),
+        session: "s1".into(),
+        text_only: true,
+        thoughts: false,
+        exit_on_turn_end: true,
+    };
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tail::run(opts, buf.clone()),
+    )
+    .await
+    .expect("tail should flush available tail and finish on live turn end")
+    .expect("tail ok");
+
+    assert_eq!(buf.as_string(), "reply 200reply LIVE");
+}

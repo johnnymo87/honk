@@ -149,7 +149,7 @@ async fn run_once<W: Write>(
         };
 
         // Check for session/load response
-        if frame.get("id") == Some(&json!(load_req_id)) {
+        if frame.get("method").is_none() && frame.get("id") == Some(&json!(load_req_id)) {
             if let Some(err) = frame.get("error") {
                 let err_msg = err
                     .get("message")
@@ -188,7 +188,9 @@ async fn run_once<W: Write>(
                             let Some(next_f) = client.next_frame().await? else {
                                 return Ok(RunOutcome::Disconnected);
                             };
-                            if next_f.get("id") == Some(&json!(load_req_id)) {
+                            if next_f.get("method").is_none()
+                                && next_f.get("id") == Some(&json!(load_req_id))
+                            {
                                 if let Some(err) = next_f.get("error") {
                                     let err_msg = err
                                         .get("message")
@@ -199,31 +201,48 @@ async fn run_once<W: Write>(
                                 *current_backoff = MIN_BACKOFF;
                                 continue;
                             }
-                            if next_f.get("id") == Some(&json!(page_req_id)) {
+                            if next_f.get("method").is_none()
+                                && next_f.get("id") == Some(&json!(page_req_id))
+                            {
                                 break next_f;
                             }
                             live_queue.push_back(next_f);
                         };
 
-                        if page_frame.get("error").is_some() {
+                        if let Some(err) = page_frame.get("error") {
+                            let msg = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown error");
+                            eprintln!("honk: older history incomplete: {msg}");
                             break;
                         }
                         let Some(reply) = page_frame.get("result").and_then(|v| {
                             serde_json::from_value::<honk_wire::HistoryPageReply>(v.clone()).ok()
                         }) else {
+                            eprintln!("honk: older history incomplete: malformed page reply");
                             break;
                         };
                         if reply.stale {
+                            eprintln!(
+                                "honk: older history incomplete: session epoch changed while paging"
+                            );
                             break;
                         }
                         older_pages.push(reply.frames);
-                        if reply.has_more
-                            && let Some(next_cursor) = reply.next_before
-                            && next_cursor != cursor
-                        {
-                            cursor = next_cursor;
-                        } else {
+                        if !reply.has_more {
                             break;
+                        }
+                        match reply.next_before {
+                            Some(next_cursor) if next_cursor != cursor => {
+                                cursor = next_cursor;
+                            }
+                            _ => {
+                                eprintln!(
+                                    "honk: older history incomplete: paging cursor did not advance"
+                                );
+                                break;
+                            }
                         }
                     }
                 }
@@ -257,7 +276,7 @@ async fn run_once<W: Write>(
                 }
                 initial_replay_done = true;
 
-                if ended_during_replay && opts.exit_on_turn_end {
+                if ended_during_replay && !*had_active_run && opts.exit_on_turn_end {
                     return Ok(RunOutcome::TurnEnded);
                 }
                 continue;
@@ -295,7 +314,7 @@ async fn run_once<W: Write>(
                 *last_cursor = Some(Cursor { epoch, seq });
             }
             initial_replay_done = true;
-            if ended_during_replay {
+            if ended_during_replay && !*had_active_run {
                 // The in-flight run ended during the replay frames; exit now that replay is complete
                 renderer.handle_frame(&frame, out)?;
                 if opts.exit_on_turn_end {
