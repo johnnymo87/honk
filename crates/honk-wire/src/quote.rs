@@ -24,10 +24,103 @@ pub enum Pick {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         inclusive: bool,
     },
+    /// Every reply from a local time (`HH:MM` or `MM-DD HH:MM`, matching the `# MM-DD HH:MM`
+    /// quote header) onward, inclusive of all replies in that minute.
+    Time {
+        from: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+    },
+}
+
+/// Parsed local time specification from `Pick::Time { from }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeSpec {
+    /// Bare `HH:MM` (most recent occurrence).
+    Time { hour: u8, minute: u8 },
+    /// Explicit `MM-DD HH:MM` (most recent matching year).
+    DateTime {
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+    },
+}
+
+impl TimeSpec {
+    /// Canonical display string (`HH:MM` or `MM-DD HH:MM`).
+    pub fn display(self) -> String {
+        match self {
+            TimeSpec::Time { hour, minute } => format!("{hour:02}:{minute:02}"),
+            TimeSpec::DateTime {
+                month,
+                day,
+                hour,
+                minute,
+            } => format!("{month:02}-{day:02} {hour:02}:{minute:02}"),
+        }
+    }
+}
+
+fn parse_u8_digits(s: &str, min_len: usize, max_len: usize) -> Option<u8> {
+    if s.len() < min_len || s.len() > max_len || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u8>().ok()
+}
+
+fn parse_hhmm(s: &str) -> Option<(u8, u8)> {
+    let (h, m) = s.split_once(':')?;
+    let hour = parse_u8_digits(h, 1, 2)?;
+    let minute = parse_u8_digits(m, 2, 2)?;
+    (hour <= 23 && minute <= 59).then_some((hour, minute))
+}
+
+fn parse_mmdd(s: &str) -> Option<(u8, u8)> {
+    let (mo, d) = s.split_once('-')?;
+    let month = parse_u8_digits(mo, 1, 2)?;
+    let day = parse_u8_digits(d, 1, 2)?;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 29,
+        _ => return None,
+    };
+    (day >= 1 && day <= max_day).then_some((month, day))
+}
+
+/// Parses a local time string (`HH:MM` or `MM-DD HH:MM`, matching quote headers).
+/// Returns a user-facing error message on malformed or out-of-range input.
+pub fn parse_time_spec(raw: &str) -> Result<TimeSpec, String> {
+    let trimmed = raw.trim();
+    let bad = || {
+        format!(
+            "invalid time {trimmed:?}: expected HH:MM or MM-DD HH:MM (e.g. 00:07 or 12-27 00:07)"
+        )
+    };
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    match parts.as_slice() {
+        [hm] => {
+            let (hour, minute) = parse_hhmm(hm).ok_or_else(bad)?;
+            Ok(TimeSpec::Time { hour, minute })
+        }
+        [md, hm] => {
+            let (month, day) = parse_mmdd(md).ok_or_else(bad)?;
+            let (hour, minute) = parse_hhmm(hm).ok_or_else(bad)?;
+            Ok(TimeSpec::DateTime {
+                month,
+                day,
+                hour,
+                minute,
+            })
+        }
+        _ => Err(bad()),
+    }
 }
 
 impl Pick {
-    /// For notices: "since your last prompt", "the last 5 replies", "since your last quote".
+    /// For notices: "since your last prompt", "the last 5 replies", "since your last quote",
+    /// "since 00:07".
     pub fn describe(&self) -> String {
         match self {
             Pick::Last { n: 1 } => "the last reply".into(),
@@ -35,6 +128,7 @@ impl Pick {
             Pick::Since => "since your last prompt".into(),
             Pick::Prev => "since your previous prompt".into(),
             Pick::After { .. } => "since your last quote".into(),
+            Pick::Time { from, .. } => format!("since {from}"),
         }
     }
 
@@ -45,6 +139,7 @@ impl Pick {
             Pick::Since => "/quote full".to_string(),
             Pick::Prev => "/quote full prev".to_string(),
             Pick::After { .. } => ":quote more full".to_string(),
+            Pick::Time { from, .. } => format!("/quote full since {from}"),
         }
     }
 }
@@ -290,6 +385,92 @@ mod tests {
             serde_json::to_value(&r_inc).unwrap()["pick"]["inclusive"],
             true
         );
+
+        let r_time: QuoteReq = serde_json::from_value(json!({
+            "sessionId": "s", "pick": {"kind": "time", "from": "00:07"}
+        }))
+        .unwrap();
+        assert_eq!(
+            r_time.pick,
+            Pick::Time {
+                from: "00:07".into(),
+                to: None,
+            }
+        );
+        assert_eq!(r_time.pick.describe(), "since 00:07");
+        assert_eq!(r_time.pick.full_form(), "/quote full since 00:07");
+        assert_eq!(
+            serde_json::to_value(&r_time).unwrap()["pick"],
+            json!({"kind": "time", "from": "00:07"})
+        );
+        let r_dt: QuoteReq = serde_json::from_value(json!({
+            "sessionId": "s", "pick": {"kind": "time", "from": "12-27 00:07"}
+        }))
+        .unwrap();
+        assert_eq!(
+            r_dt.pick,
+            Pick::Time {
+                from: "12-27 00:07".into(),
+                to: None,
+            }
+        );
+        assert_eq!(r_dt.pick.describe(), "since 12-27 00:07");
+        assert_eq!(r_dt.pick.full_form(), "/quote full since 12-27 00:07");
+    }
+
+    #[test]
+    fn parse_time_spec_valid_and_invalid() {
+        assert_eq!(
+            parse_time_spec("00:07"),
+            Ok(TimeSpec::Time { hour: 0, minute: 7 })
+        );
+        assert_eq!(
+            parse_time_spec("9:05"),
+            Ok(TimeSpec::Time { hour: 9, minute: 5 })
+        );
+        assert_eq!(parse_time_spec("23:59").unwrap().display(), "23:59");
+        assert_eq!(
+            parse_time_spec("12-27 00:07"),
+            Ok(TimeSpec::DateTime {
+                month: 12,
+                day: 27,
+                hour: 0,
+                minute: 7,
+            })
+        );
+        assert_eq!(
+            parse_time_spec("1-2 3:04").unwrap().display(),
+            "01-02 03:04"
+        );
+        assert_eq!(
+            parse_time_spec("02-29 12:00"),
+            Ok(TimeSpec::DateTime {
+                month: 2,
+                day: 29,
+                hour: 12,
+                minute: 0,
+            })
+        );
+        for bad in [
+            "",
+            "   ",
+            "24:00",
+            "12:60",
+            "12:5",
+            "012:00",
+            "-1:00",
+            "00-01 00:00",
+            "13-01 00:00",
+            "02-30 00:00",
+            "04-31 00:00",
+            "12-27",
+            "2026-12-27 00:07",
+            "12-27 00:07 extra",
+            "noon",
+        ] {
+            let err = parse_time_spec(bad).unwrap_err();
+            assert!(err.contains("invalid time"), "{bad} -> {err}");
+        }
     }
 
     #[test]

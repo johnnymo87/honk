@@ -683,3 +683,163 @@ async fn after_pick_returns_only_replies_after_last_reply_id() {
         ]])
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quote_time_pick_exact_inexact_empty_and_invalid() {
+    let fake = FakeGoose::start().await;
+    fake.advertise_patched(true);
+    let h = Honkd::spawn(&fake.url(), fake.secret_file(), &[]).await;
+    let mut v = Viewer::connect(&h).await;
+
+    // Timestamps relative to now so `HH:MM` and `MM-DD HH:MM` always resolve cleanly in local TZ.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let min0 = ((now - 600) / 60) * 60; // 10 minutes ago, start of minute
+    let min2 = min0 + 120; // 8 minutes ago (exact minute with 2 replies)
+    let min5 = min0 + 300; // 5 minutes ago (after a human answer)
+    let min8 = min0 + 480; // 2 minutes ago (no replies at or after)
+
+    let sid = "ses_time_pick";
+    let log_dir = h.state_dir.path().join("sessions");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_path = log_dir.join(format!("{sid}.jsonl"));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&log_path).unwrap();
+        writeln!(f, "{}", json!({ "epoch": 1, "resume_from": null })).unwrap();
+        let frames = [
+            json!({ "seq": 1, "id": null, "frame": { "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid, "update": {
+                "sessionUpdate": "user_message_chunk", "messageId": "u0",
+                "content": { "type": "text", "text": "[sw wake run=r reason=early] early" },
+                "_meta": { "goose": { "created": min0 } }
+            }}}}),
+            json!({ "seq": 2, "id": null, "frame": { "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid, "update": {
+                "sessionUpdate": "agent_message_chunk", "messageId": "a0",
+                "content": { "type": "text", "text": "early reply" },
+                "_meta": { "goose": { "created": min0 + 5 } }
+            }}}}),
+            json!({ "seq": 3, "id": null, "frame": { "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid, "update": {
+                "sessionUpdate": "user_message_chunk", "messageId": "u1",
+                "content": { "type": "text", "text": "[sw wake run=r reason=m1] m1" },
+                "_meta": { "goose": { "created": min2 } }
+            }}}}),
+            json!({ "seq": 4, "id": null, "frame": { "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid, "update": {
+                "sessionUpdate": "agent_message_chunk", "messageId": "a1",
+                "content": { "type": "text", "text": "same minute first" },
+                "_meta": { "goose": { "created": min2 + 5 } }
+            }}}}),
+            json!({ "seq": 5, "id": null, "frame": { "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid, "update": {
+                "sessionUpdate": "user_message_chunk", "messageId": "u2",
+                "content": { "type": "text", "text": "[sw wake run=r reason=m2] m2" },
+                "_meta": { "goose": { "created": min2 + 30 } }
+            }}}}),
+            json!({ "seq": 6, "id": null, "frame": { "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid, "update": {
+                "sessionUpdate": "agent_message_chunk", "messageId": "a2",
+                "content": { "type": "text", "text": "same minute second" },
+                "_meta": { "goose": { "created": min2 + 45 } }
+            }}}}),
+            json!({ "seq": 7, "id": null, "frame": { "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid, "update": {
+                "sessionUpdate": "user_message_chunk", "messageId": "u3",
+                "content": { "type": "text", "text": "thanks, I answered after" },
+                "_meta": { "goose": { "created": min5 } }
+            }}}}),
+            json!({ "seq": 8, "id": null, "frame": { "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid, "update": {
+                "sessionUpdate": "agent_message_chunk", "messageId": "a3",
+                "content": { "type": "text", "text": "reply after human answer" },
+                "_meta": { "goose": { "created": min5 + 15 } }
+            }}}}),
+        ];
+        for frame in frames {
+            writeln!(f, "{frame}").unwrap();
+        }
+    }
+
+    let hhmm = |ts: i64| honkd::quote::pick::local_time(ts).unwrap()[6..].to_string();
+    let mmdd_hhmm = |ts: i64| honkd::quote::pick::local_time(ts).unwrap();
+
+    // 1. Exact minute match with multiple replies in that minute + human reply after.
+    let res = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "time", "from": hhmm(min2) }, "full": true }),
+        )
+        .await;
+    assert_eq!(res["result"]["empty"], Value::Null, "{res}");
+    let replies = res["result"]["replies"].as_array().unwrap();
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[0]["passages"], json!([["same minute first"]]));
+    assert_eq!(replies[1]["passages"], json!([["same minute second"]]));
+    assert_eq!(
+        replies[2]["passages"],
+        json!([["reply after human answer"]])
+    );
+    assert_eq!(res["result"]["lastReplyId"], "a3");
+    assert!(res["result"].get("skippedSinceLastPrompt").is_none());
+    assert_eq!(res["result"]["notices"].as_array().unwrap().len(), 1);
+
+    // 2. Inexact minute (min2 + 60 has no reply; next reply is at min5): quotes from min5 with notice.
+    let min3_hdr = mmdd_hhmm(min2 + 60);
+    let min5_hdr = mmdd_hhmm(min5);
+    let res = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "time", "from": min3_hdr }, "full": true }),
+        )
+        .await;
+    assert_eq!(res["result"]["empty"], Value::Null, "{res}");
+    assert_eq!(res["result"]["replies"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        res["result"]["notices"][0],
+        json!(format!("no reply at {min3_hdr}; starting from {min5_hdr}"))
+    );
+
+    // 3. No reply at or after cutoff: empty = "nothing_since" naming latest reply's time.
+    let min8_hhmm = hhmm(min8);
+    let res = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "time", "from": min8_hhmm }, "full": true }),
+        )
+        .await;
+    assert_eq!(res["result"]["empty"], "nothing_since", "{res}");
+    assert_eq!(
+        res["result"]["notices"][0],
+        json!(format!(
+            "no replies at or after {min8_hhmm}; latest reply was at {min5_hdr}"
+        ))
+    );
+
+    // 4. Invalid time returns JSON-RPC -32602 with user-facing message.
+    let res = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "time", "from": "02-30 00:07" }, "full": true }),
+        )
+        .await;
+    assert_eq!(res["error"]["code"], -32602, "{res}");
+    assert!(
+        res["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid time"),
+        "{res}"
+    );
+
+    // 5. Future `to` field is rejected explicitly with -32602 rather than silently ignored.
+    let res = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "time", "from": hhmm(min2), "to": hhmm(min5) }, "full": true }),
+        )
+        .await;
+    assert_eq!(res["error"]["code"], -32602, "{res}");
+    assert!(
+        res["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not supported yet"),
+        "{res}"
+    );
+}

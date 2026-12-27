@@ -11,6 +11,7 @@
 //! A `/compact` is not his prompt: stall-watch sends them too, and nothing tells the two apart.
 //! See docs/plans/2026-11-19-quote-replies.md.
 
+use super::time::{ResolvedTime, TimeZone};
 use super::turns::{Block, Kind};
 pub use honk_wire::quote::{Pick, quote_lines};
 pub use honk_wire::{Trigger, classify};
@@ -24,6 +25,9 @@ pub enum Empty {
     NeverSpoke,
     /// `Since` or `After`, but no turn after the anchor has reply text yet.
     NothingSince,
+    /// `Time`, and there are replies in the transcript, but none at or after the requested time.
+    /// Carries the formatted local time (`MM-DD HH:MM`) of the latest timestamped reply, if any.
+    NothingSinceTime { latest: Option<String> },
     /// `Prev`, but the transcript has only one prompt of yours.
     OnePrompt,
     /// `After { id }`, but no turn in the transcript has an assistant block with `id`.
@@ -39,6 +43,9 @@ pub struct Quoted {
     pub replies: Vec<Reply>,
     /// `Since`: the text of the prompt counted from.
     pub your_prompt: Option<String>,
+    /// `Time`: standalone notice when no reply fell in the requested minute and we started from
+    /// the next reply after it (e.g. `"no reply at 00:00; starting from 00:07"`).
+    pub time_notice: Option<String>,
 }
 
 /// One picked reply: its `# <time> (<label>)` header line and its text.
@@ -127,9 +134,29 @@ pub fn build(
     running: bool,
     fmt_time: impl Fn(i64) -> Option<String>,
 ) -> Result<Quoted, Empty> {
+    build_with_time(
+        blocks,
+        pick,
+        None,
+        running,
+        fmt_time,
+        &super::time::SystemTz,
+    )
+}
+
+/// Like [`build`], with an already-resolved cutoff and timezone for `Pick::Time`.
+pub fn build_with_time(
+    blocks: &[Block],
+    pick: &Pick,
+    resolved_time: Option<&ResolvedTime>,
+    running: bool,
+    fmt_time: impl Fn(i64) -> Option<String>,
+    tz: &impl TimeZone,
+) -> Result<Quoted, Empty> {
     let turns = build_turns(blocks);
     let last_idx = turns.len().checked_sub(1);
     let mut your_prompt = None;
+    let mut time_notice = None;
     let (start, n, empty) = match pick {
         Pick::Last { n } => (0, *n, Empty::NoReplies),
         Pick::Since | Pick::Prev => {
@@ -158,6 +185,43 @@ pub fn build(
             };
             let start = if *inclusive { pos } else { pos + 1 };
             (start, usize::MAX, Empty::NothingSince)
+        }
+        Pick::Time { .. } => {
+            let resolved = resolved_time.expect("Pick::Time requires resolved_time");
+            let all_eligible: Vec<(usize, &Turn)> = turns
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| !t.reply.is_empty() && !t.is_compact)
+                .collect();
+            if all_eligible.is_empty() {
+                return Err(Empty::NoReplies);
+            }
+            let Some(pos) = all_eligible
+                .iter()
+                .position(|(_, t)| t.created.is_some_and(|c| c >= resolved.secs))
+            else {
+                let latest = all_eligible
+                    .iter()
+                    .filter_map(|(_, t)| t.created)
+                    .max()
+                    .and_then(&fmt_time);
+                return Err(Empty::NothingSinceTime { latest });
+            };
+            let first_created = all_eligible[pos].1.created.expect("matched created");
+            if let Some(actual_local) = tz.local_minute(first_created)
+                && actual_local != resolved.local
+            {
+                let actual_str = if !resolved.had_date && actual_local.same_date(resolved.local) {
+                    actual_local.format_hhmm()
+                } else {
+                    actual_local.format_header()
+                };
+                time_notice = Some(format!(
+                    "no reply at {}; starting from {actual_str}",
+                    resolved.display
+                ));
+            }
+            (all_eligible[pos].0, usize::MAX, Empty::NoReplies)
         }
     };
     let eligible: Vec<(usize, &Turn)> = turns
@@ -206,6 +270,7 @@ pub fn build(
         count: picked.len(),
         replies,
         your_prompt,
+        time_notice,
     })
 }
 

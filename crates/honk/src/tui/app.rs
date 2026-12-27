@@ -917,28 +917,26 @@ impl App {
         self.history_stash.clear();
     }
 
-    /// `/quote [full|all] [N|prev|more] [-- <notes>]` (or multi-line `/quote [N|prev]\n<notes>`)
-    /// / `:quote ...`: loads coordinator replies, quoted, into the composer: since your last
-    /// prompt, the last N, since your previous prompt, or (`more`) since the newest reply already
-    /// quoted in this view (appended to the end of the composer without touching existing text).
-    /// Without `full`, trimmed by the default model to what you need to see. Notes guide
-    /// selection (floor, not ceiling) and prefill answers under matching passages; unmatched
-    /// notes appear at the end. For `:quote [N|prev] --` (trailing `--` with no inline notes),
-    /// non-empty composer text is sent as notes; plain `:quote` keeps the current composer text
-    /// as a draft below the quote.
+    /// `/quote [full|all] [N|prev|more|since <HH:MM|MM-DD HH:MM>] [-- <notes>]` (or multi-line
+    /// `/quote [N|prev|since <time>]\n<notes>`) / `:quote ...`: loads coordinator replies, quoted,
+    /// into the composer: since your last prompt, the last N, since your previous prompt, since a
+    /// local time, or (`more`) since the newest reply already quoted in this view (appended to the
+    /// end of the composer without touching existing text). Without `full`, trimmed by the default
+    /// model to what you need to see. Notes guide selection (floor, not ceiling) and prefill
+    /// answers under matching passages; unmatched notes appear at the end. For `:quote [N|prev|since <time>] --`
+    /// (trailing `--` with no inline notes), non-empty composer text is sent as notes; plain
+    /// `:quote` keeps the current composer text as a draft below the quote.
     pub fn quote(&mut self, arg: &str, keep_draft: bool) {
-        let Some((quote_pick, trim, has_dash, inline_notes)) = self.parse_quote_arg(arg) else {
-            if !keep_draft && !arg.contains('\n') && !arg.contains("--") {
-                self.set_composer_text("");
-                self.reset_event_handler();
+        let (quote_pick, trim, has_dash, inline_notes) = match self.parse_quote_arg(arg) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if !keep_draft && !arg.contains('\n') && !arg.contains("--") {
+                    self.set_composer_text("");
+                    self.reset_event_handler();
+                }
+                self.transcript.apply_notice(Notice::warning(err));
+                return;
             }
-            self.transcript.apply_notice(Notice::warning(format!(
-                "invalid /quote argument {:?}: use /quote, /quote N, /quote prev or :quote more \
-                 (trimmed by the model; add notes after a newline, `-- <notes>`, or `:quote --`), \
-                 or add `full` (every line)",
-                arg.trim()
-            )));
-            return;
         };
         let (pick, append) = match quote_pick {
             QuotePick::Normal(p) => (p, false),
@@ -1067,9 +1065,20 @@ impl App {
         self.trim_drawn_secs = None;
     }
 
-    /// `[full|all] [N|prev|more] [-- <notes>]` (optionally followed by `\n<notes>`) as
-    /// `(which replies, whether to trim them, has_dash, optional notes)`; None if malformed.
-    fn parse_quote_arg(&self, arg: &str) -> Option<(QuotePick, bool, bool, Option<String>)> {
+    /// `[full|all] [N|prev|more|since <HH:MM|MM-DD HH:MM>] [-- <notes>]` (optionally followed by
+    /// `\n<notes>`) as `(which replies, whether to trim them, has_dash, optional notes)`.
+    fn parse_quote_arg(
+        &self,
+        arg: &str,
+    ) -> Result<(QuotePick, bool, bool, Option<String>), String> {
+        let generic_err = || {
+            format!(
+                "invalid /quote argument {:?}: use /quote, /quote N, /quote prev, /quote since \
+                 <HH:MM|MM-DD HH:MM> or :quote more (trimmed by the model; add notes after a \
+                 newline, `-- <notes>`, or `:quote --`), or add `full` (every line)",
+                arg.trim()
+            )
+        };
         let (first_line, rest_lines) = match arg.split_once('\n') {
             Some((a, b)) => (
                 a.trim_end_matches('\r'),
@@ -1079,7 +1088,7 @@ impl App {
         };
         let (cmd_part, has_dash, inline_notes) = split_quote_dash(first_line);
         // `full` (or `all`) may come before or after the rest: `/quote all 20`, `/quote 20 all`,
-        // `:quote more full`, `:quote full more`.
+        // `:quote more full`, `:quote full more`, `/quote full since 00:07`, `/quote since 00:07 full`.
         let all: Vec<&str> = cmd_part.split_whitespace().collect();
         let words: Vec<&str> = all
             .iter()
@@ -1089,17 +1098,30 @@ impl App {
         let trim = match all.len() - words.len() {
             0 => true,
             1 => false,
-            _ => return None,
+            _ => return Err(generic_err()),
         };
         let pick = match words.as_slice() {
             [] => QuotePick::Normal(Pick::Since),
             ["prev"] => QuotePick::Normal(Pick::Prev),
             ["more"] => QuotePick::More,
-            [n] => match n.parse::<usize>().ok()? {
-                0 => return None,
-                n => QuotePick::Normal(Pick::Last { n }),
+            ["since"] => {
+                return Err("/quote since requires a time: HH:MM or MM-DD HH:MM \
+                     (e.g. /quote since 00:07 or /quote since 12-27 00:07)"
+                    .into());
+            }
+            ["since", rest @ ..] => {
+                let raw = rest.join(" ");
+                let spec = honk_wire::quote::parse_time_spec(&raw)?;
+                QuotePick::Normal(Pick::Time {
+                    from: spec.display(),
+                    to: None,
+                })
+            }
+            [n] => match n.parse::<usize>().ok().filter(|&n| n > 0) {
+                Some(n) => QuotePick::Normal(Pick::Last { n }),
+                None => return Err(generic_err()),
             },
-            _ => return None,
+            _ => return Err(generic_err()),
         };
         let notes = match (inline_notes, rest_lines) {
             (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
@@ -1107,7 +1129,7 @@ impl App {
             (None, Some(b)) => Some(b.to_string()),
             (None, None) => None,
         };
-        Some((pick, trim, has_dash, notes))
+        Ok((pick, trim, has_dash, notes))
     }
 
     /// Puts `text` in the composer ahead of `draft`, maximized, in normal mode at the top.
@@ -3493,6 +3515,54 @@ mod tests {
             ("quote all 2", Pick::Last { n: 2 }, true),
             ("quote 2 all", Pick::Last { n: 2 }, true),
             ("quote full prev", Pick::Prev, true),
+            (
+                "quote since 00:07",
+                Pick::Time {
+                    from: "00:07".into(),
+                    to: None,
+                },
+                false,
+            ),
+            (
+                "quote since 9:05",
+                Pick::Time {
+                    from: "09:05".into(),
+                    to: None,
+                },
+                false,
+            ),
+            (
+                "quote since 12-27 00:07",
+                Pick::Time {
+                    from: "12-27 00:07".into(),
+                    to: None,
+                },
+                false,
+            ),
+            (
+                "quote full since 00:07",
+                Pick::Time {
+                    from: "00:07".into(),
+                    to: None,
+                },
+                true,
+            ),
+            (
+                "quote since 00:07 full",
+                Pick::Time {
+                    from: "00:07".into(),
+                    to: None,
+                },
+                true,
+            ),
+            (
+                "quote all since 12-27 00:07",
+                Pick::Time {
+                    from: "12-27 00:07".into(),
+                    to: None,
+                },
+                true,
+            ),
         ] {
             let (mut app, _rx) = quote_app();
             app.execute_app_command(arg);
@@ -3730,6 +3800,78 @@ mod tests {
             cmd_rx.try_recv().unwrap(),
             UiCommand::Line("/quoted".into())
         );
+    }
+
+    #[test]
+    fn test_quote_since_time_notes_and_errors() {
+        let (mut app, _rx) = quote_app();
+
+        // Inline `--` separates digit-leading notes from the time.
+        app.set_composer_text("/quote since 00:07 -- 12:30 check this");
+        submit(&mut app);
+        let t = app.trim.as_ref().expect("trim started");
+        assert_eq!(
+            t.req.pick,
+            Pick::Time {
+                from: "00:07".into(),
+                to: None,
+            }
+        );
+        assert_eq!(t.req.notes.as_deref(), Some("12:30 check this"));
+        assert!(last_notice(&app).contains("since 00:07"));
+        assert!(last_notice(&app).contains("/quote full since 00:07"));
+        app.cancel_trim();
+
+        // Multi-line notes starting with digits.
+        app.set_composer_text("/quote since 12-27 00:07\n42 things to check");
+        submit(&mut app);
+        let t = app.trim.as_ref().expect("trim started");
+        assert_eq!(
+            t.req.pick,
+            Pick::Time {
+                from: "12-27 00:07".into(),
+                to: None,
+            }
+        );
+        assert_eq!(t.req.notes.as_deref(), Some("42 things to check"));
+        app.cancel_trim();
+
+        // `:quote since <time> --` pulls pre-typed digit-leading notes from composer.
+        app.set_composer_text("12-28 01:00 looks fine");
+        app.execute_app_command("quote since 00:07 --");
+        let t = app.trim.as_ref().expect("trim started");
+        assert_eq!(
+            t.req.pick,
+            Pick::Time {
+                from: "00:07".into(),
+                to: None,
+            }
+        );
+        assert_eq!(t.req.notes.as_deref(), Some("12-28 01:00 looks fine"));
+        app.cancel_trim();
+
+        // Missing time after `since`.
+        app.execute_app_command("quote since");
+        assert!(app.trim.is_none());
+        assert!(last_notice(&app).contains("/quote since requires a time"));
+
+        // Invalid time formats and unseparated trailing tokens.
+        for bad in [
+            "quote since 25:00",
+            "quote since 02-30 00:07",
+            "quote since 12-27",
+            "quote since 00:07 extra",
+            "quote since 00:07 12:30 note",
+            "quote since noon",
+        ] {
+            app.execute_app_command(bad);
+            assert!(app.trim.is_none(), "{bad}");
+            assert!(
+                last_notice(&app).contains("invalid time"),
+                "{bad} -> {}",
+                last_notice(&app)
+            );
+        }
     }
 
     #[test]
