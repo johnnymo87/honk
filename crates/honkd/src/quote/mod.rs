@@ -5,6 +5,7 @@
 //! `_honk/oneshot` call per batch). Wire types: `honk_wire::quote`. See docs/chat.md.
 
 pub mod pick;
+pub mod time;
 pub mod trim;
 pub mod turns;
 
@@ -90,6 +91,8 @@ pub struct Pending {
     pub pick: Pick,
     /// `"<how they were picked>; "` or empty, for the notices.
     pub note: String,
+    /// Standalone one-line notice for `Pick::Time` when no reply fell in the requested minute.
+    pub time_notice: Option<String>,
     /// "3 replies since your last prompt", for the notices.
     pub what: String,
     /// Split notes from `req.notes` (empty when no notes were passed).
@@ -176,15 +179,42 @@ pub fn prepare_with_stats(
     batch_bytes: usize,
     fmt_time: impl Fn(i64) -> Option<String>,
 ) -> (Step, PickStats) {
+    prepare_with_stats_and_time(
+        blocks,
+        asked,
+        None,
+        full,
+        notes,
+        running,
+        batch_bytes,
+        fmt_time,
+        &time::SystemTz,
+    )
+}
+
+/// Like [`prepare_with_stats`], with an already-resolved cutoff and timezone for `Pick::Time`.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_stats_and_time(
+    blocks: &[turns::Block],
+    asked: Pick,
+    resolved_time: Option<&time::ResolvedTime>,
+    full: bool,
+    notes: Option<&str>,
+    running: bool,
+    batch_bytes: usize,
+    fmt_time: impl Fn(i64) -> Option<String>,
+    tz: &impl time::TimeZone,
+) -> (Step, PickStats) {
     let notes = notes.map(trim::split_notes).unwrap_or_default();
     let notes_count = notes.len();
     let is_after = matches!(asked, Pick::After { .. });
-    let since_count = if is_after {
+    let suppress_skipped = matches!(asked, Pick::After { .. } | Pick::Time { .. });
+    let since_count = if suppress_skipped {
         None
     } else {
         pick::count_since_last_prompt(blocks)
     };
-    let build = |p: &Pick| pick::build(blocks, p, running, &fmt_time);
+    let build = |p: &Pick| pick::build_with_time(blocks, p, resolved_time, running, &fmt_time, tz);
     let (result, used, note) = match build(&asked) {
         Err(pick::Empty::OnePrompt) => (
             build(&Pick::Since),
@@ -220,6 +250,25 @@ pub fn prepare_with_stats(
                     "no replies {}{yet}; /quote N quotes the last N replies",
                     used.describe()
                 )
+            };
+            return (empty(Empty::NothingSince, notice, notes), stats);
+        }
+        Err(pick::Empty::NothingSinceTime { latest }) => {
+            let stats = PickStats {
+                notes_count,
+                ..Default::default()
+            };
+            let asked_display = resolved_time
+                .map(|r| r.display.as_str())
+                .unwrap_or_else(|| match &asked {
+                    Pick::Time { from, .. } => from.as_str(),
+                    _ => "",
+                });
+            let notice = match latest {
+                Some(t) => {
+                    format!("no replies at or after {asked_display}; latest reply was at {t}")
+                }
+                None => format!("no replies at or after {asked_display}"),
             };
             return (empty(Empty::NothingSince, notice, notes), stats);
         }
@@ -276,10 +325,16 @@ pub fn prepare_with_stats(
     });
     let what = quoted_what(&q, &used);
     let note = note.map(|n| format!("{n}; ")).unwrap_or_default();
+    let time_notice = q.time_notice.clone();
     let done = |notice: String, unmatched_notes: Vec<String>| {
+        let mut notices = Vec::with_capacity(2);
+        if let Some(tn) = time_notice.clone() {
+            notices.push(tn);
+        }
+        notices.push(notice);
         Step::Done(QuoteReply {
             replies: untrimmed(&q),
-            notices: vec![notice],
+            notices,
             unmatched_notes,
             skipped_since_last_prompt: skipped_wire,
             last_reply_id: last_reply_id.clone(),
@@ -321,6 +376,7 @@ pub fn prepare_with_stats(
             quoted: q,
             pick: used,
             note,
+            time_notice,
             what,
             notes,
             skipped_since_last_prompt: skipped_wire,
@@ -359,11 +415,16 @@ pub fn finish(p: &Pending, answers: &[Result<trim::Answer, String>], cached: boo
     } else {
         " with your notes"
     };
+    let mut notices = Vec::with_capacity(2);
+    if let Some(tn) = &p.time_notice {
+        notices.push(tn.clone());
+    }
+    notices.push(format!(
+        "{}trimmed {} to what needs you{with_notes}{how}",
+        p.note, p.what
+    ));
     let mut reply = QuoteReply {
-        notices: vec![format!(
-            "{}trimmed {} to what needs you{with_notes}{how}",
-            p.note, p.what
-        )],
+        notices,
         skipped_since_last_prompt: p.skipped_since_last_prompt,
         last_reply_id: p.quoted.replies.last().map(|r| r.id.clone()),
         ..Default::default()
@@ -399,6 +460,9 @@ pub fn finish(p: &Pending, answers: &[Result<trim::Answer, String>], cached: boo
         }
         Err(why) => {
             reply.notices.clear();
+            if let Some(tn) = &p.time_notice {
+                reply.notices.push(tn.clone());
+            }
             if !p.note.is_empty() {
                 reply
                     .notices
@@ -454,7 +518,11 @@ fn count_complete_eligible_turns(blocks: &[turns::Block]) -> usize {
     count
 }
 
-fn pick_needs_older(blocks: &[turns::Block], pick: &Pick) -> bool {
+fn pick_needs_older(
+    blocks: &[turns::Block],
+    pick: &Pick,
+    resolved_time: Option<&time::ResolvedTime>,
+) -> bool {
     match pick {
         Pick::Since => !blocks.iter().any(|b| {
             b.kind == turns::Kind::User
@@ -477,6 +545,28 @@ fn pick_needs_older(blocks: &[turns::Block], pick: &Pick) -> bool {
             None => true,
             Some(pos) => *inclusive && !blocks[..pos].iter().any(|b| b.kind == turns::Kind::User),
         },
+        Pick::Time { .. } => {
+            let Some(resolved) = resolved_time else {
+                return false;
+            };
+            // If no eligible reply is loaded yet, keep paging so an empty-reply tail doesn't
+            // misreport "no replies to quote" instead of naming the latest earlier reply.
+            if count_complete_eligible_turns(blocks) == 0 {
+                return true;
+            }
+            // Need older pages until we see at least one block strictly older than `resolved.secs`
+            // (so we didn't miss an earlier reply in the same minute or an earlier user block
+            // labelling the first matching reply).
+            let Some(first_older) = blocks
+                .iter()
+                .position(|b| b.created.is_some_and(|c| c < resolved.secs))
+            else {
+                return true;
+            };
+            blocks[..first_older].iter().any(|b| {
+                b.kind == turns::Kind::Assistant && b.created.is_some_and(|c| c >= resolved.secs)
+            })
+        }
     }
 }
 
@@ -495,6 +585,7 @@ fn pick_kind_and_n(pick: &Pick) -> (&'static str, Option<usize>) {
         Pick::Prev => ("prev", None),
         Pick::Last { n } => ("last", Some(*n)),
         Pick::After { .. } => ("after", None),
+        Pick::Time { .. } => ("time", None),
     }
 }
 
@@ -687,6 +778,22 @@ impl Hub {
         if matches!(&req.pick, Pick::After { id, .. } if id.trim().is_empty()) {
             return Err(QuoteError::BadRequest("pick.id must not be empty".into()));
         }
+        let mut pick = req.pick;
+        let resolved_time = match &mut pick {
+            Pick::Time { from, to } => {
+                if to.is_some() {
+                    return Err(QuoteError::BadRequest(
+                        "time ranges (pick.to) are not supported yet".into(),
+                    ));
+                }
+                let resolved =
+                    time::resolve_time_spec(from, time::now_unix_secs(), &time::SystemTz)
+                        .map_err(QuoteError::BadRequest)?;
+                *from = resolved.display.clone();
+                Some(resolved)
+            }
+            _ => None,
+        };
         if req
             .notes
             .as_ref()
@@ -721,7 +828,7 @@ impl Hub {
                 _ = &mut cancel => return Err(QuoteError::Cancelled),
             }
         };
-        while meta.has_more && pick_needs_older(&blocks, &req.pick) {
+        while meta.has_more && pick_needs_older(&blocks, &pick, resolved_time.as_ref()) {
             let Some(before) = meta.before.clone() else {
                 break;
             };
@@ -749,14 +856,16 @@ impl Hub {
             }
         }
         let running = running_before || self.is_session_running(&sid);
-        let (step, stats) = prepare_with_stats(
+        let (step, stats) = prepare_with_stats_and_time(
             &blocks,
-            req.pick,
+            pick,
+            resolved_time.as_ref(),
             req.full,
             req.notes.as_deref(),
             running,
             self.quote_batch_bytes,
             pick::local_time,
+            &time::SystemTz,
         );
         drop(blocks);
         log.stats = stats;
@@ -1454,25 +1563,37 @@ mod tests {
         let human = user("please check");
 
         // Leading orphan assistant reply is not counted as a complete turn when paging.
-        assert!(pick_needs_older(&[ast("orphan", 1)], &Pick::Last { n: 1 }));
-        assert!(pick_needs_older(std::slice::from_ref(&wake), &Pick::Since));
+        assert!(pick_needs_older(
+            &[ast("orphan", 1)],
+            &Pick::Last { n: 1 },
+            None
+        ));
+        assert!(pick_needs_older(
+            std::slice::from_ref(&wake),
+            &Pick::Since,
+            None
+        ));
         assert!(pick_needs_older(
             &[compact.clone(), ast("Compaction complete", 1)],
-            &Pick::Since
+            &Pick::Since,
+            None
         ));
         assert!(!pick_needs_older(
             std::slice::from_ref(&human),
-            &Pick::Since
+            &Pick::Since,
+            None
         ));
 
         // Prev needs at least two non-/compact human prompts.
         assert!(pick_needs_older(
             &[human.clone(), compact.clone()],
-            &Pick::Prev
+            &Pick::Prev,
+            None
         ));
         assert!(!pick_needs_older(
             &[human.clone(), human.clone()],
-            &Pick::Prev
+            &Pick::Prev,
+            None
         ));
 
         // Last { n } counts complete eligible turns (skips /compact and multi-block replies count once).
@@ -1485,8 +1606,8 @@ mod tests {
             human.clone(),
             ast("answer", 4),
         ];
-        assert!(!pick_needs_older(&blocks, &Pick::Last { n: 2 }));
-        assert!(pick_needs_older(&blocks, &Pick::Last { n: 3 }));
+        assert!(!pick_needs_older(&blocks, &Pick::Last { n: 2 }, None));
+        assert!(pick_needs_older(&blocks, &Pick::Last { n: 3 }, None));
 
         // After { id } stops when the anchor block id is present (and for inclusive, has a preceding user block).
         assert!(!pick_needs_older(
@@ -1494,21 +1615,24 @@ mod tests {
             &Pick::After {
                 id: "a_4".into(),
                 inclusive: false
-            }
+            },
+            None
         ));
         assert!(!pick_needs_older(
             &blocks,
             &Pick::After {
                 id: "a_4".into(),
                 inclusive: true
-            }
+            },
+            None
         ));
         assert!(pick_needs_older(
             &blocks,
             &Pick::After {
                 id: "a_missing".into(),
                 inclusive: false
-            }
+            },
+            None
         ));
         // Mid-turn tail starting on an assistant block: inclusive needs the preceding user prompt,
         // whereas exclusive starts at the next turn and does not.
@@ -1518,14 +1642,249 @@ mod tests {
             &Pick::After {
                 id: "a_99".into(),
                 inclusive: true
-            }
+            },
+            None
         ));
         assert!(!pick_needs_older(
             &orphan_anchor,
             &Pick::After {
                 id: "a_99".into(),
                 inclusive: false
-            }
+            },
+            None
         ));
+
+        // Time { from } needs older pages until a block strictly older than the cutoff is loaded.
+        let resolved_at = |secs: i64| time::ResolvedTime {
+            secs,
+            local: time::LocalMinute {
+                year: 2026,
+                month: 12,
+                day: 27,
+                hour: 0,
+                minute: 7,
+            },
+            had_date: false,
+            display: "00:07".into(),
+        };
+        let t_pick = Pick::Time {
+            from: "00:07".into(),
+            to: None,
+        };
+        // Oldest block is at secs=100; cutoff=100 still needs older (another reply in the same minute
+        // or the user prompt for this turn could be on the previous page).
+        let tail = vec![wake.clone(), ast("r1", 100), human.clone(), ast("r2", 200)];
+        assert!(pick_needs_older(&tail, &t_pick, Some(&resolved_at(100))));
+        assert!(pick_needs_older(&tail, &t_pick, Some(&resolved_at(50))));
+        // Once we have a block at secs=100 < cutoff=150, no older page is needed.
+        assert!(!pick_needs_older(&tail, &t_pick, Some(&resolved_at(150))));
+    }
+
+    #[test]
+    fn time_pick_exact_inexact_empty_and_trim_paths() {
+        use time::TimeZone as _;
+        // Fixed UTC timezone for deterministic header/minute matching.
+        struct UtcTz;
+        impl time::TimeZone for UtcTz {
+            fn local_minute(&self, secs: i64) -> Option<time::LocalMinute> {
+                let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+                let t: libc::time_t = secs;
+                if unsafe { libc::gmtime_r(&t, &mut tm) }.is_null() {
+                    return None;
+                }
+                Some(time::LocalMinute {
+                    year: tm.tm_year + 1900,
+                    month: (tm.tm_mon + 1) as u8,
+                    day: tm.tm_mday as u8,
+                    hour: tm.tm_hour as u8,
+                    minute: tm.tm_min as u8,
+                })
+            }
+            fn resolve_local(&self, m: time::LocalMinute) -> Option<i64> {
+                // Howard Hinnant civil-to-days.
+                let y = i64::from(m.year) - i64::from(m.month <= 2);
+                let era = y.div_euclid(400);
+                let yoe = y.rem_euclid(400);
+                let mp = i64::from(m.month) + if m.month > 2 { -3 } else { 9 };
+                let doy = (153 * mp + 2) / 5 + i64::from(m.day) - 1;
+                let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+                let days = era * 146_097 + doe - 719_468;
+                Some(days * 86_400 + i64::from(m.hour) * 3600 + i64::from(m.minute) * 60)
+            }
+        }
+        let tz = UtcTz;
+        let fmt_utc = |secs: i64| tz.local_minute(secs).map(|m| m.format_header());
+        // 2026-12-27 00:00:00 UTC = 1_798_329_600
+        let base = tz
+            .resolve_local(time::LocalMinute {
+                year: 2026,
+                month: 12,
+                day: 27,
+                hour: 0,
+                minute: 0,
+            })
+            .unwrap();
+        let now = base + 8 * 3600; // 08:00 UTC
+
+        let blocks = vec![
+            user("[sw wake run=r reason=early] early"),
+            ast("before cutoff", base + 6 * 60 + 59), // 00:06:59
+            user("[sw wake run=r reason=a] a"),
+            ast("same minute 1", base + 7 * 60 + 5), // 00:07:05
+            user("[sw wake run=r reason=b] b"),
+            ast("same minute 2", base + 7 * 60 + 55), // 00:07:55
+            user("i answered after!"),
+            ast("after human answer", base + 15 * 60 + 10), // 00:15:10
+        ];
+
+        // 1. Exact minute match: includes BOTH replies in 00:07 AND the reply after Jonathan's prompt.
+        let r_exact = time::resolve_time_spec("00:07", now, &tz).unwrap();
+        let (step, stats) = prepare_with_stats_and_time(
+            &blocks,
+            Pick::Time {
+                from: r_exact.display.clone(),
+                to: None,
+            },
+            Some(&r_exact),
+            true,
+            None,
+            false,
+            100_000,
+            fmt_utc,
+            &tz,
+        );
+        let reply = done(step);
+        assert_eq!(reply.empty, None);
+        assert_eq!(reply.replies.len(), 3);
+        assert_eq!(reply.replies[0].passages, vec![vec!["same minute 1"]]);
+        assert_eq!(reply.replies[1].passages, vec![vec!["same minute 2"]]);
+        assert_eq!(reply.replies[2].passages, vec![vec!["after human answer"]]);
+        assert_eq!(
+            reply.notices,
+            vec!["quoted 3 replies since 00:07, untrimmed"]
+        );
+        assert_eq!(reply.skipped_since_last_prompt, None);
+        assert_eq!(stats.skipped_since_last_prompt, None);
+        assert!(reply.last_reply_id.is_some());
+
+        // 2. Inexact minute match (bare time, same day): notice uses HH:MM.
+        let r_inexact = time::resolve_time_spec("00:00", now, &tz).unwrap();
+        let (step, _) = prepare_with_stats_and_time(
+            &blocks,
+            Pick::Time {
+                from: r_inexact.display.clone(),
+                to: None,
+            },
+            Some(&r_inexact),
+            true,
+            None,
+            false,
+            100_000,
+            fmt_utc,
+            &tz,
+        );
+        let reply = done(step);
+        assert_eq!(reply.replies.len(), 4);
+        assert_eq!(
+            reply.notices,
+            vec![
+                "no reply at 00:00; starting from 00:06",
+                "quoted 4 replies since 00:00, untrimmed",
+            ]
+        );
+
+        // 3. Inexact minute match with explicit date: notice uses MM-DD HH:MM.
+        let r_dt = time::resolve_time_spec("12-27 00:10", now, &tz).unwrap();
+        let (step, _) = prepare_with_stats_and_time(
+            &blocks,
+            Pick::Time {
+                from: r_dt.display.clone(),
+                to: None,
+            },
+            Some(&r_dt),
+            true,
+            None,
+            false,
+            100_000,
+            fmt_utc,
+            &tz,
+        );
+        let reply = done(step);
+        assert_eq!(reply.replies.len(), 1);
+        assert_eq!(
+            reply.notices,
+            vec![
+                "no reply at 12-27 00:10; starting from 12-27 00:15",
+                "quoted 1 reply since 12-27 00:10, untrimmed",
+            ]
+        );
+
+        // 4. Inexact notice survives trim failure as well as trim success.
+        let long_text = "x".repeat(trim::MIN_BYTES + 100);
+        let long_blocks = vec![user("u"), ast(&long_text, base + 15 * 60 + 10)];
+        let (step, _) = prepare_with_stats_and_time(
+            &long_blocks,
+            Pick::Time {
+                from: r_dt.display.clone(),
+                to: None,
+            },
+            Some(&r_dt),
+            false,
+            None,
+            false,
+            100_000,
+            fmt_utc,
+            &tz,
+        );
+        let p = pending(step);
+        let failed = finish(&p, &[Err("timeout".into())], false);
+        assert_eq!(
+            failed.notices,
+            vec!["no reply at 12-27 00:10; starting from 12-27 00:15"]
+        );
+        assert!(failed.warnings[0].contains("trim failed"));
+
+        // 5. No reply at or after cutoff: NothingSince naming latest reply's time.
+        let r_late = time::resolve_time_spec("01:00", now, &tz).unwrap();
+        let (step, _) = prepare_with_stats_and_time(
+            &blocks,
+            Pick::Time {
+                from: r_late.display.clone(),
+                to: None,
+            },
+            Some(&r_late),
+            true,
+            None,
+            false,
+            100_000,
+            fmt_utc,
+            &tz,
+        );
+        let reply = done(step);
+        assert_eq!(reply.empty, Some(Empty::NothingSince));
+        assert!(reply.replies.is_empty());
+        assert_eq!(
+            reply.notices,
+            vec!["no replies at or after 01:00; latest reply was at 12-27 00:15"]
+        );
+
+        // 6. No replies at all in session: NoReplies.
+        let (step, _) = prepare_with_stats_and_time(
+            &[],
+            Pick::Time {
+                from: r_exact.display.clone(),
+                to: None,
+            },
+            Some(&r_exact),
+            true,
+            None,
+            false,
+            100_000,
+            fmt_utc,
+            &tz,
+        );
+        let reply = done(step);
+        assert_eq!(reply.empty, Some(Empty::NoReplies));
+        assert_eq!(reply.notices, vec!["no replies to quote"]);
     }
 }

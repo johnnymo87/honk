@@ -513,3 +513,94 @@ async fn test_quote_reads_full_history_across_paged_export() {
         "expected at least one paged export request with `before`: {reqs_after_quote:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_quote_time_pick_pages_cold_loaded_session_over_500_messages() {
+    let fake = FakeGoose::start().await;
+    fake.advertise_patched(true);
+    fake.set_paged_export_version(Some(1));
+
+    let sid = "ses_quote_time_paged";
+    fake.insert_session(sid, "/tmp");
+
+    // Build 320 user+assistant turns (640 messages > 500-message cold-load tail), all within the
+    // last ~10 hours so `MM-DD HH:MM` resolves in the current year regardless of when the test runs.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Anchor at the start of a minute ~10 hours ago, spacing turns 60s apart so each turn has a
+    // distinct local minute.
+    let start_secs = ((now - 10 * 3600) / 60) * 60;
+    let mut conv = Vec::new();
+    for i in 0..320u64 {
+        let ts = start_secs + i * 60;
+        let prompt = if i == 280 {
+            // Human answered well after our target time (i = 20): Pick::Time must still quote
+            // everything from turn 20 onward, including turns before and after turn 280.
+            "human reply after cutoff".to_string()
+        } else {
+            format!("[sw wake run=r reason=t{i}] Woken {i}")
+        };
+        conv.push(export_msg(&format!("u{i}"), "user", &prompt, ts));
+        conv.push(export_msg(
+            &format!("a{i}"),
+            "assistant",
+            &format!("reply {i}"),
+            ts + 10,
+        ));
+    }
+    fake.set_export_data(sid, json!({ "conversation": conv }));
+
+    let h = honkd(&fake).await;
+    let mut viewer = Viewer::connect(&h).await;
+    // Cold load: SessionLog on disk holds only the last ~500 messages (turns ~70..320).
+    let _ = load_and_collect(&mut viewer, sid, Some(10)).await;
+
+    // Target turn 20 (well before the 500-message tail!).
+    let target_ts = (start_secs + 20 * 60 + 10) as i64;
+    let target_header = honkd::quote::pick::local_time(target_ts).unwrap();
+
+    let reqs_before = fake.export_requests().len();
+    let res = viewer
+        .call(
+            honk_wire::quote::METHOD,
+            json!({
+                "sessionId": sid,
+                "pick": { "kind": "time", "from": target_header },
+                "full": true,
+            }),
+        )
+        .await;
+    assert!(res.get("error").is_none(), "unexpected error: {res}");
+    let r = &res["result"];
+    assert_eq!(r["empty"], Value::Null, "{res}");
+
+    let replies = r["replies"].as_array().expect("replies array");
+    assert_eq!(
+        replies.len(),
+        300,
+        "expected turns 20..320 (300 replies), got {}",
+        replies.len()
+    );
+    assert_eq!(replies[0]["passages"], json!([["reply 20"]]));
+    assert!(
+        replies[0]["header"]
+            .as_str()
+            .unwrap()
+            .ends_with(" (wake: t20)"),
+        "first reply must keep its user trigger after paging: {}",
+        replies[0]["header"]
+    );
+    assert_eq!(replies[299]["passages"], json!([["reply 319"]]));
+    assert_eq!(r["lastReplyId"], "a319");
+    assert!(r.get("skippedSinceLastPrompt").is_none());
+
+    let reqs_after = fake.export_requests();
+    assert!(
+        reqs_after[reqs_before..]
+            .iter()
+            .any(|req| req.get("before").is_some()),
+        "Pick::Time must have paged older history from goose: {reqs_after:?}"
+    );
+}
