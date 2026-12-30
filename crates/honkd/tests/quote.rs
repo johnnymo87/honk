@@ -843,3 +843,533 @@ async fn quote_time_pick_exact_inexact_empty_and_invalid() {
         "{res}"
     );
 }
+
+async fn spawn_mock_pigeon(app: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quote_includes_sw_say_posts_in_place_by_time_and_supports_after() {
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+    use std::sync::{Arc, Mutex};
+
+    let seen_auth = Arc::new(Mutex::new(None::<String>));
+    let seen_auth_c = seen_auth.clone();
+    let post_ts_ms = 1_798_654_260_000_i64; // 13:11:00
+    let app = axum::Router::new().route(
+        "/goose/sessions/{sid}/posts",
+        get(move |headers: HeaderMap| {
+            let seen_auth = seen_auth_c.clone();
+            async move {
+                *seen_auth.lock().unwrap() = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                axum::Json(json!({
+                    "posts": [
+                        {
+                            "id": "post_widget_1",
+                            "text": "**Deploy of widget-api finished cleanly at 13:06.**",
+                            "created_at": post_ts_ms
+                        }
+                    ]
+                }))
+            }
+        }),
+    );
+    let pigeon_url = spawn_mock_pigeon(app).await;
+    let tok_dir = tempfile::tempdir().unwrap();
+    let tok_path = tok_dir.path().join("pigeon-tok");
+    std::fs::write(&tok_path, "test-pigeon-secret\n").unwrap();
+
+    let fake = FakeGoose::start().await;
+    let h = honkd(
+        &fake,
+        &[
+            "--swarm-mcp-bin",
+            "/bin/true",
+            "--swarm-pigeon-url",
+            &pigeon_url,
+            "--swarm-pigeon-token-file",
+            tok_path.to_str().unwrap(),
+        ],
+    )
+    .await;
+
+    let sid = "20261104_say";
+    let dir = h.state_dir.path().join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let chunk = |kind: &str, id: &str, text: &str, created: i64| {
+        json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid,
+            "update": { "sessionUpdate": kind, "messageId": id,
+                "content": { "type": "text", "text": text },
+                "_meta": { "goose": { "created": created } } } } })
+    };
+    let frames = [
+        chunk("user_message_chunk", "u1", "status?", 1_798_654_000),
+        chunk("agent_message_chunk", "a1", "All quiet.", 1_798_654_010),
+        chunk(
+            "user_message_chunk",
+            "w1",
+            "[sw wake run=r1 reason=heartbeat:open_item] Woken",
+            1_798_654_250,
+        ),
+        chunk(
+            "agent_message_chunk",
+            "a2",
+            "I posted one update to the channel: widget-api deploy.",
+            1_798_654_265,
+        ),
+    ];
+    let mut out = json!({ "epoch": 1, "resume_from": null }).to_string();
+    for (i, f) in frames.iter().enumerate() {
+        out.push('\n');
+        out.push_str(&json!({ "seq": i + 1, "id": null, "frame": f }).to_string());
+    }
+    out.push('\n');
+    std::fs::write(dir.join(format!("{sid}.jsonl")), out).unwrap();
+
+    let mut v = Viewer::connect(&h).await;
+    let res = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "since" }, "full": true }),
+        )
+        .await;
+    let r = &res["result"];
+    assert_eq!(r["warnings"], json!([]), "{res}");
+    assert_eq!(
+        seen_auth.lock().unwrap().as_deref(),
+        Some("Bearer test-pigeon-secret")
+    );
+    let replies = r["replies"].as_array().unwrap();
+    assert_eq!(replies.len(), 3, "{res}");
+    // 1. Answer to human prompt
+    assert!(replies[0]["header"].as_str().unwrap().ends_with(" (you)"));
+    assert_eq!(replies[0]["passages"], json!([["All quiet."]]));
+    // 2. ./sw say post in the wake turn (13:11:00) BEFORE the wake's closing answer (13:11:05)
+    assert!(
+        replies[1]["header"]
+            .as_str()
+            .unwrap()
+            .ends_with(" (post, wake: heartbeat:open_item)"),
+        "{}",
+        replies[1]["header"]
+    );
+    assert_eq!(
+        replies[1]["passages"],
+        json!([["**Deploy of widget-api finished cleanly at 13:06.**"]])
+    );
+    assert_eq!(replies[1]["inProgress"], false);
+    // 3. Closing answer of the wake turn
+    assert!(
+        replies[2]["header"]
+            .as_str()
+            .unwrap()
+            .ends_with(" (wake: heartbeat:open_item)")
+    );
+    assert_eq!(
+        replies[2]["passages"],
+        json!([["I posted one update to the channel: widget-api deploy."]])
+    );
+
+    // :quote more anchored on the post's id returns only the closing answer after it.
+    let res_after = v
+        .call(
+            "_honk/quote",
+            json!({
+                "sessionId": sid,
+                "pick": { "kind": "after", "id": "post_widget_1" },
+                "full": true
+            }),
+        )
+        .await;
+    let after_replies = res_after["result"]["replies"].as_array().unwrap();
+    assert_eq!(after_replies.len(), 1, "{res_after}");
+    assert_eq!(
+        after_replies[0]["passages"],
+        json!([["I posted one update to the channel: widget-api deploy."]])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quote_succeeds_with_warning_when_pigeon_posts_unavailable() {
+    use axum::http::StatusCode;
+    use axum::routing::get;
+
+    let app = axum::Router::new().route(
+        "/goose/sessions/{sid}/posts",
+        get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+    );
+    let pigeon_url = spawn_mock_pigeon(app).await;
+
+    let fake = FakeGoose::start().await;
+    let h = honkd(
+        &fake,
+        &[
+            "--swarm-mcp-bin",
+            "/bin/true",
+            "--swarm-pigeon-url",
+            &pigeon_url,
+        ],
+    )
+    .await;
+    write_log(h.state_dir.path(), "20261124_err");
+
+    let mut v = Viewer::connect(&h).await;
+    let res = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": "20261124_err", "pick": { "kind": "last", "n": 1 }, "full": true }),
+        )
+        .await;
+    let r = &res["result"];
+    assert_eq!(r["empty"], Value::Null, "{res}");
+    assert_eq!(r["replies"].as_array().unwrap().len(), 1);
+    let warnings = r["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{res}");
+    assert!(
+        warnings[0].as_str().unwrap().contains("./sw say posts")
+            && warnings[0].as_str().unwrap().contains("500"),
+        "{}",
+        warnings[0]
+    );
+
+    // :quote more anchored on a post id when pigeon is unavailable returns a clear notice + warning.
+    let res_post_after = v
+        .call(
+            "_honk/quote",
+            json!({
+                "sessionId": "20261124_err",
+                "pick": { "kind": "after", "id": "post_missing_1" },
+                "full": true
+            }),
+        )
+        .await;
+    let ra = &res_post_after["result"];
+    assert_eq!(ra["empty"], "nothing_since", "{res_post_after}");
+    assert!(
+        ra["notices"][0]
+            .as_str()
+            .unwrap()
+            .contains("pigeon is unavailable"),
+        "{res_post_after}"
+    );
+    assert_eq!(ra["warnings"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quote_pages_older_history_with_posts_and_filters_unloaded_posts() {
+    use axum::routing::get;
+
+    let app = axum::Router::new().route(
+        "/goose/sessions/{sid}/posts",
+        get(|| async {
+            axum::Json(json!({
+                "posts": [
+                    { "id": "post_old_page", "text": "older page post", "created_at": 1_798_600_050_000_i64 },
+                    { "id": "post_cur_page", "text": "current page post", "created_at": 1_798_650_050_000_i64 }
+                ]
+            }))
+        }),
+    );
+    let pigeon_url = spawn_mock_pigeon(app).await;
+
+    let fake = FakeGoose::start().await;
+    let sid = "20261104_paged";
+    fake.set_export_data(
+        sid,
+        json!({
+            "conversation": [
+                {
+                    "id": "u_old",
+                    "role": "user",
+                    "created": 1_798_600_000,
+                    "content": [{ "type": "text", "text": "older prompt" }],
+                    "metadata": { "userVisible": true, "agentVisible": true }
+                },
+                {
+                    "id": "a_old",
+                    "role": "assistant",
+                    "created": 1_798_600_100,
+                    "content": [{ "type": "text", "text": "older answer" }],
+                    "metadata": { "userVisible": true, "agentVisible": true }
+                },
+                {
+                    "id": "u_cur",
+                    "role": "user",
+                    "created": 1_798_650_000,
+                    "content": [{ "type": "text", "text": "current prompt" }],
+                    "metadata": { "userVisible": true, "agentVisible": true }
+                },
+                {
+                    "id": "a_cur",
+                    "role": "assistant",
+                    "created": 1_798_650_100,
+                    "content": [{ "type": "text", "text": "current answer" }],
+                    "metadata": { "userVisible": true, "agentVisible": true }
+                }
+            ]
+        }),
+    );
+
+    let h = honkd(
+        &fake,
+        &[
+            "--swarm-mcp-bin",
+            "/bin/true",
+            "--swarm-pigeon-url",
+            &pigeon_url,
+        ],
+    )
+    .await;
+
+    let dir = h.state_dir.path().join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let chunk = |kind: &str, id: &str, text: &str, created: i64| {
+        json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid,
+            "update": { "sessionUpdate": kind, "messageId": id,
+                "content": { "type": "text", "text": text },
+                "_meta": { "goose": { "created": created } } } } })
+    };
+    let frames = [
+        chunk("user_message_chunk", "u_cur", "current prompt", 1_798_650_000),
+        chunk("agent_message_chunk", "a_cur", "current answer", 1_798_650_100),
+    ];
+    let mut out = json!({
+        "epoch": 1,
+        "resume_from": null,
+        "has_more": true,
+        "before": "2",
+        "total_messages": 4
+    })
+    .to_string();
+    for (i, f) in frames.iter().enumerate() {
+        out.push('\n');
+        out.push_str(&json!({ "seq": i + 1, "id": null, "frame": f }).to_string());
+    }
+    out.push('\n');
+    std::fs::write(dir.join(format!("{sid}.jsonl")), out).unwrap();
+
+    let mut v = Viewer::connect(&h).await;
+    // 1. Since (does not page older): includes post_cur_page + current answer, NOT post_old_page.
+    let res_since = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "since" }, "full": true }),
+        )
+        .await;
+    let since_replies = res_since["result"]["replies"].as_array().unwrap();
+    assert_eq!(since_replies.len(), 2, "{res_since}");
+    assert_eq!(since_replies[0]["passages"], json!([["current page post"]]));
+    assert_eq!(since_replies[1]["passages"], json!([["current answer"]]));
+
+    // 2. Prev (pages older): includes post_old_page (labelled `(post, you)`), older answer,
+    //    post_cur_page, and current answer in chronological order.
+    let res_prev = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "prev" }, "full": true }),
+        )
+        .await;
+    let prev_replies = res_prev["result"]["replies"].as_array().unwrap();
+    assert_eq!(prev_replies.len(), 4, "{res_prev}");
+    assert!(
+        prev_replies[0]["header"]
+            .as_str()
+            .unwrap()
+            .ends_with(" (post, you)")
+    );
+    assert_eq!(prev_replies[0]["passages"], json!([["older page post"]]));
+    assert_eq!(prev_replies[1]["passages"], json!([["older answer"]]));
+    assert_eq!(prev_replies[2]["passages"], json!([["current page post"]]));
+    assert_eq!(prev_replies[3]["passages"], json!([["current answer"]]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_prompt_stamps_created_so_pre_text_post_joins_its_turn() {
+    use axum::routing::get;
+    use std::sync::{Arc, Mutex};
+
+    let post_ts_ms = Arc::new(Mutex::new(0i64));
+    let post_ts_c = post_ts_ms.clone();
+    let app = axum::Router::new().route(
+        "/goose/sessions/{sid}/posts",
+        get(move || {
+            let ts = *post_ts_c.lock().unwrap();
+            async move {
+                axum::Json(json!({
+                    "posts": [
+                        {
+                            "id": "post_live_turn",
+                            "text": "Status update posted mid-turn.",
+                            "created_at": ts
+                        }
+                    ]
+                }))
+            }
+        }),
+    );
+    let pigeon_url = spawn_mock_pigeon(app).await;
+
+    let fake = FakeGoose::start().await;
+    let h = honkd(
+        &fake,
+        &[
+            "--swarm-mcp-bin",
+            "/bin/true",
+            "--swarm-pigeon-url",
+            &pigeon_url,
+        ],
+    )
+    .await;
+
+    let mut v = Viewer::connect(&h).await;
+    let new_res = v
+        .call("session/new", json!({ "cwd": "/tmp", "mcpServers": [] }))
+        .await;
+    let sid = new_res["result"]["sessionId"].as_str().unwrap().to_string();
+
+    let now_secs = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+
+    // First prompt (earlier turn)
+    let t1 = now_secs();
+    fake.script_frames(vec![
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "session_info_update",
+                    "_meta": { "goose": { "activeRunId": "run_1" } }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "msg_turn_1",
+                    "content": { "type": "text", "text": "First answer." },
+                    "_meta": { "goose": { "created": t1 } }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "session_info_update",
+                    "_meta": { "goose": { "activeRunId": Value::Null } }
+                }
+            }
+        }),
+    ]);
+    let r1 = v
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "[sw wake run=r0 reason=mail] earlier" }]
+            }),
+        )
+        .await;
+    assert!(r1["result"].is_object(), "{r1}");
+
+    // Wait 1.1s so the second prompt has a strictly later unix second than the first turn.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let post_secs = now_secs() + 1;
+    *post_ts_ms.lock().unwrap() = post_secs * 1000;
+    fake.script_frames(vec![
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "session_info_update",
+                    "_meta": { "goose": { "activeRunId": "run_2" } }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "msg_turn_2",
+                    "content": { "type": "text", "text": "Closing answer after post." },
+                    "_meta": { "goose": { "created": post_secs + 2 } }
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "session_info_update",
+                    "_meta": { "goose": { "activeRunId": Value::Null } }
+                }
+            }
+        }),
+    ]);
+
+    // Second prompt (human turn) synthesized by honkd with `_meta.goose.created`.
+    let r2 = v
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "what is up?" }]
+            }),
+        )
+        .await;
+    assert!(r2["result"].is_object(), "{r2}");
+
+    // Plain `/quote full` (Pick::Since) must include BOTH the post and the closing answer,
+    // with the post labelled `(post, you)` — proving honkd stamped `_meta.goose.created` on
+    // the synthesized user frame.
+    let res = v
+        .call(
+            "_honk/quote",
+            json!({ "sessionId": sid, "pick": { "kind": "since" }, "full": true }),
+        )
+        .await;
+    let replies = res["result"]["replies"].as_array().unwrap();
+    assert_eq!(replies.len(), 2, "{res}");
+    assert!(
+        replies[0]["header"].as_str().unwrap().ends_with(" (post, you)"),
+        "{}",
+        replies[0]["header"]
+    );
+    assert_eq!(
+        replies[0]["passages"],
+        json!([["Status update posted mid-turn."]])
+    );
+    assert!(replies[1]["header"].as_str().unwrap().ends_with(" (you)"));
+    assert_eq!(
+        replies[1]["passages"],
+        json!([["Closing answer after post."]])
+    );
+}

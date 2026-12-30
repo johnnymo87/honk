@@ -11,6 +11,7 @@
 //! A `/compact` is not his prompt: stall-watch sends them too, and nothing tells the two apart.
 //! See docs/plans/2026-11-19-quote-replies.md.
 
+use super::posts::Post;
 use super::time::{ResolvedTime, TimeZone};
 use super::turns::{Block, Kind};
 pub use honk_wire::quote::{Pick, quote_lines};
@@ -63,13 +64,34 @@ pub struct Reply {
     pub created: Option<i64>,
 }
 
+struct AssistantBlock {
+    id: String,
+    text: String,
+    created: Option<i64>,
+}
+
 struct Turn {
     trigger: Trigger,
     is_compact: bool,
     prompt: String,
-    reply: Vec<String>,
-    reply_ids: Vec<String>,
-    created: Option<i64>,
+    user_created: Option<i64>,
+    blocks: Vec<AssistantBlock>,
+}
+
+impl Turn {
+    fn first_created(&self) -> Option<i64> {
+        self.user_created
+            .into_iter()
+            .chain(self.blocks.iter().filter_map(|b| b.created))
+            .min()
+    }
+
+    fn last_created(&self) -> Option<i64> {
+        self.user_created
+            .into_iter()
+            .chain(self.blocks.iter().filter_map(|b| b.created))
+            .max()
+    }
 }
 
 fn build_turns(blocks: &[Block]) -> Vec<Turn> {
@@ -80,9 +102,8 @@ fn build_turns(blocks: &[Block]) -> Vec<Turn> {
                 trigger: classify(&b.text),
                 is_compact: b.text.trim() == "/compact",
                 prompt: b.text.clone(),
-                reply: Vec::new(),
-                reply_ids: Vec::new(),
-                created: None,
+                user_created: b.created,
+                blocks: Vec::new(),
             }),
             Kind::Assistant => {
                 if turns.is_empty() {
@@ -90,19 +111,18 @@ fn build_turns(blocks: &[Block]) -> Vec<Turn> {
                         trigger: Trigger::Start,
                         is_compact: false,
                         prompt: String::new(),
-                        reply: Vec::new(),
-                        reply_ids: Vec::new(),
-                        created: None,
+                        user_created: None,
+                        blocks: Vec::new(),
                     });
                 }
                 let turn = turns.last_mut().expect("non-empty");
                 let text = b.text.trim();
                 if !text.is_empty() {
-                    if turn.created.is_none() {
-                        turn.created = b.created;
-                    }
-                    turn.reply.push(text.to_string());
-                    turn.reply_ids.push(b.id.clone());
+                    turn.blocks.push(AssistantBlock {
+                        id: b.id.clone(),
+                        text: text.to_string(),
+                        created: b.created,
+                    });
                 }
             }
         }
@@ -110,19 +130,336 @@ fn build_turns(blocks: &[Block]) -> Vec<Turn> {
     turns
 }
 
-/// Number of eligible replies from Jonathan's last non-`/compact` prompt onward, or `None` if
-/// the transcript has no prompt of his.
-pub fn count_since_last_prompt(blocks: &[Block]) -> Option<usize> {
-    let turns = build_turns(blocks);
+/// Computes an effective start timestamp (unix seconds) for each turn so posts can be assigned
+/// even when a turn's user block has no `_meta.goose.created` (e.g., pre-existing honkd logs
+/// recorded before user-frame timestamping).
+fn effective_turn_starts(turns: &[Turn]) -> Vec<Option<i64>> {
+    let mut starts = Vec::with_capacity(turns.len());
+    let mut prev_end: Option<i64> = None;
+    for t in turns {
+        let start = if let Some(u) = t.user_created {
+            // A queued steer can carry a `created` timestamp earlier than the previous turn's
+            // last assistant block; clamp to `prev_end` so posts from the earlier turn stay there.
+            Some(prev_end.map_or(u, |pe| u.max(pe)))
+        } else if let Some(pe) = prev_end {
+            // The turn began after the previous turn's last known block; clamp to this turn's
+            // own first block if it happened in the same second.
+            let inferred = pe.saturating_add(1);
+            Some(match t.first_created() {
+                Some(fc) if fc < inferred => fc,
+                _ => inferred,
+            })
+        } else {
+            t.first_created()
+        };
+        starts.push(start);
+        if let Some(le) = t.last_created() {
+            prev_end = Some(prev_end.map_or(le, |p| p.max(le)));
+        }
+    }
+    starts
+}
+
+/// Assigns each non-empty, unique-id post to its enclosing turn by delivery timestamp.
+/// Posts earlier than every timestamped turn are attached to a `Trigger::Start` turn at index 0
+/// (unless turn 0 itself has an untimestamped user block, in which case it may have started
+/// before the post).
+fn assign_posts_to_turns(turns: &mut Vec<Turn>, posts: &[Post]) -> Vec<Vec<Post>> {
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut valid: Vec<Post> = posts
+        .iter()
+        .filter(|p| !p.text.trim().is_empty() && seen_ids.insert(p.id.as_str()))
+        .cloned()
+        .collect();
+    if valid.is_empty() {
+        return vec![Vec::new(); turns.len()];
+    }
+    valid.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+
+    let starts = effective_turn_starts(turns);
+    let any_timestamped = starts.iter().any(Option::is_some);
+    let mut per_turn: Vec<Vec<Post>> = vec![Vec::new(); turns.len()];
+    let mut before_all: Vec<Post> = Vec::new();
+
+    for post in valid {
+        let secs = post.created_secs();
+        if let Some(idx) = starts.iter().rposition(|s| s.is_some_and(|st| st <= secs)) {
+            per_turn[idx].push(post);
+        } else if !any_timestamped {
+            if turns.is_empty() {
+                before_all.push(post);
+            } else {
+                per_turn[turns.len() - 1].push(post);
+            }
+        } else if turns
+            .first()
+            .is_some_and(|t| t.trigger != Trigger::Start && t.user_created.is_none())
+        {
+            per_turn[0].push(post);
+        } else {
+            before_all.push(post);
+        }
+    }
+
+    if !before_all.is_empty() {
+        if turns.first().is_some_and(|t| t.trigger == Trigger::Start) {
+            before_all.append(&mut per_turn[0]);
+            per_turn[0] = before_all;
+        } else {
+            turns.insert(
+                0,
+                Turn {
+                    trigger: Trigger::Start,
+                    is_compact: false,
+                    prompt: String::new(),
+                    user_created: None,
+                    blocks: Vec::new(),
+                },
+            );
+            per_turn.insert(0, before_all);
+        }
+    }
+
+    per_turn
+}
+
+struct EmitItem {
+    turn_idx: usize,
+    ids: Vec<String>,
+    reply: Reply,
+}
+
+fn format_post_header(
+    trigger: &Trigger,
+    created_secs: i64,
+    fmt_time: &impl Fn(i64) -> Option<String>,
+) -> String {
+    let label = match trigger {
+        Trigger::Start => "post".to_string(),
+        other => format!("post, {}", other.label()),
+    };
+    let mut header = String::from("# ");
+    if let Some(time) = fmt_time(created_secs) {
+        header.push_str(&time);
+        header.push(' ');
+    }
+    header.push_str(&format!("({label})"));
+    header
+}
+
+fn format_answer_header(
+    trigger: &Trigger,
+    created: Option<i64>,
+    in_progress: bool,
+    fmt_time: &impl Fn(i64) -> Option<String>,
+) -> String {
+    let mut label = trigger.label();
+    if in_progress {
+        label.push_str(", in progress");
+    }
+    let mut header = String::from("# ");
+    if let Some(time) = created.and_then(fmt_time) {
+        header.push_str(&time);
+        header.push(' ');
+    }
+    header.push_str(&format!("({label})"));
+    header
+}
+
+fn collect_items(
+    turns: &[Turn],
+    per_turn_posts: &[Vec<Post>],
+    running: bool,
+    fmt_time: &impl Fn(i64) -> Option<String>,
+) -> Vec<EmitItem> {
+    let last_idx = turns.len().checked_sub(1);
+    let mut items = Vec::new();
+    for (idx, (turn, posts)) in turns.iter().zip(per_turn_posts.iter()).enumerate() {
+        let turn_in_progress = running && Some(idx) == last_idx;
+        let has_answer = !turn.blocks.is_empty() && !turn.is_compact;
+        let mut prompt_for_turn =
+            (turn.trigger == Trigger::You && !turn.is_compact).then(|| turn.prompt.clone());
+
+        if posts.is_empty() {
+            if has_answer {
+                let created = turn.blocks.iter().find_map(|b| b.created);
+                let text = turn
+                    .blocks
+                    .iter()
+                    .map(|b| b.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let ids: Vec<String> = turn.blocks.iter().map(|b| b.id.clone()).collect();
+                items.push(EmitItem {
+                    turn_idx: idx,
+                    ids: ids.clone(),
+                    reply: Reply {
+                        id: ids[0].clone(),
+                        header: format_answer_header(
+                            &turn.trigger,
+                            created,
+                            turn_in_progress,
+                            fmt_time,
+                        ),
+                        text,
+                        in_progress: turn_in_progress,
+                        your_prompt: prompt_for_turn.take(),
+                        created,
+                    },
+                });
+            }
+            continue;
+        }
+
+        // If a delivered post in this turn has the exact same trimmed text as the turn's
+        // completed assistant answer, emit it once (as the post) and keep the assistant's
+        // message ids as aliases so `Pick::After` still resolves either id.
+        let mut full_dedup_post_idx = None;
+        if has_answer && !turn_in_progress {
+            let full_answer = turn
+                .blocks
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let ans_trimmed = full_answer.trim();
+            full_dedup_post_idx = posts.iter().position(|p| p.text.trim() == ans_trimmed);
+        }
+
+        if !has_answer || full_dedup_post_idx.is_some() {
+            for (pi, p) in posts.iter().enumerate() {
+                let secs = p.created_secs();
+                let mut ids = vec![p.id.clone()];
+                if full_dedup_post_idx == Some(pi) {
+                    ids.extend(turn.blocks.iter().map(|b| b.id.clone()));
+                }
+                items.push(EmitItem {
+                    turn_idx: idx,
+                    ids,
+                    reply: Reply {
+                        id: p.id.clone(),
+                        header: format_post_header(&turn.trigger, secs, fmt_time),
+                        text: p.text.trim().to_string(),
+                        in_progress: false,
+                        your_prompt: prompt_for_turn.take(),
+                        created: Some(secs),
+                    },
+                });
+            }
+            continue;
+        }
+
+        // Interleave assistant blocks and posts chronologically, splitting assistant text at post
+        // boundaries so pre-post text, post, and closing answer appear in order and `:quote more`
+        // anchored on a post still picks up closing text written after it.
+        // Blocks with `created < post.created_secs()` precede that post; blocks with `created >=
+        // post.created_secs()` (or no timestamp) follow it.
+        let mut block_cursor = 0usize;
+        let mut segs: Vec<Vec<&AssistantBlock>> = Vec::with_capacity(posts.len() + 1);
+        for p in posts {
+            let p_secs = p.created_secs();
+            let start = block_cursor;
+            while block_cursor < turn.blocks.len()
+                && turn.blocks[block_cursor]
+                    .created
+                    .is_some_and(|c| c < p_secs)
+            {
+                block_cursor += 1;
+            }
+            segs.push(turn.blocks[start..block_cursor].iter().collect());
+        }
+        segs.push(turn.blocks[block_cursor..].iter().collect());
+
+        // Per-segment dedup for completed turns (if one segment matches an adjacent post).
+        let mut seg_dedup_to_post: Vec<Option<usize>> = vec![None; segs.len()];
+        if !turn_in_progress {
+            for (si, seg) in segs.iter().enumerate() {
+                if seg.is_empty() {
+                    continue;
+                }
+                let seg_text = seg
+                    .iter()
+                    .map(|b| b.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let trimmed = seg_text.trim();
+                if let Some(pi) = posts.iter().position(|p| p.text.trim() == trimmed) {
+                    seg_dedup_to_post[si] = Some(pi);
+                }
+            }
+        }
+
+        let last_seg_idx = segs.len() - 1;
+        for (si, seg) in segs.iter().enumerate() {
+            if !seg.is_empty() && seg_dedup_to_post[si].is_none() {
+                let seg_in_progress = turn_in_progress && si == last_seg_idx;
+                let created = seg.iter().find_map(|b| b.created);
+                let text = seg
+                    .iter()
+                    .map(|b| b.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let ids: Vec<String> = seg.iter().map(|b| b.id.clone()).collect();
+                items.push(EmitItem {
+                    turn_idx: idx,
+                    ids: ids.clone(),
+                    reply: Reply {
+                        id: ids[0].clone(),
+                        header: format_answer_header(
+                            &turn.trigger,
+                            created,
+                            seg_in_progress,
+                            fmt_time,
+                        ),
+                        text,
+                        in_progress: seg_in_progress,
+                        your_prompt: prompt_for_turn.take(),
+                        created,
+                    },
+                });
+            }
+            if let Some(p) = posts.get(si) {
+                let secs = p.created_secs();
+                let mut ids = vec![p.id.clone()];
+                for (dsi, mapped) in seg_dedup_to_post.iter().enumerate() {
+                    if *mapped == Some(si) {
+                        ids.extend(segs[dsi].iter().map(|b| b.id.clone()));
+                    }
+                }
+                items.push(EmitItem {
+                    turn_idx: idx,
+                    ids,
+                    reply: Reply {
+                        id: p.id.clone(),
+                        header: format_post_header(&turn.trigger, secs, fmt_time),
+                        text: p.text.trim().to_string(),
+                        in_progress: false,
+                        your_prompt: prompt_for_turn.take(),
+                        created: Some(secs),
+                    },
+                });
+            }
+        }
+    }
+    items
+}
+
+/// Number of eligible replies (answers + delivered posts) from Jonathan's last non-`/compact`
+/// prompt onward, or `None` if the transcript has no prompt of his.
+pub fn count_since_last_prompt_with_posts(blocks: &[Block], posts: &[Post]) -> Option<usize> {
+    let mut turns = build_turns(blocks);
+    let per_turn_posts = assign_posts_to_turns(&mut turns, posts);
     let start = turns
         .iter()
         .rposition(|t| t.trigger == Trigger::You && !t.is_compact)?;
-    Some(
-        turns[start..]
-            .iter()
-            .filter(|t| !t.reply.is_empty() && !t.is_compact)
-            .count(),
-    )
+    let items = collect_items(&turns, &per_turn_posts, false, &|_| None);
+    Some(items.iter().filter(|it| it.turn_idx >= start).count())
+}
+
+/// Number of eligible replies from Jonathan's last non-`/compact` prompt onward, or `None` if
+/// the transcript has no prompt of his.
+pub fn count_since_last_prompt(blocks: &[Block]) -> Option<usize> {
+    count_since_last_prompt_with_posts(blocks, &[])
 }
 
 /// Builds the quote of the turns `pick` selects, oldest first.
@@ -134,8 +471,9 @@ pub fn build(
     running: bool,
     fmt_time: impl Fn(i64) -> Option<String>,
 ) -> Result<Quoted, Empty> {
-    build_with_time(
+    build_with_posts(
         blocks,
+        &[],
         pick,
         None,
         running,
@@ -153,12 +491,33 @@ pub fn build_with_time(
     fmt_time: impl Fn(i64) -> Option<String>,
     tz: &impl TimeZone,
 ) -> Result<Quoted, Empty> {
-    let turns = build_turns(blocks);
-    let last_idx = turns.len().checked_sub(1);
+    build_with_posts(blocks, &[], pick, resolved_time, running, fmt_time, tz)
+}
+
+/// Like [`build_with_time`], also merging delivered `./sw say` posts in place by time.
+pub fn build_with_posts(
+    blocks: &[Block],
+    posts: &[Post],
+    pick: &Pick,
+    resolved_time: Option<&ResolvedTime>,
+    running: bool,
+    fmt_time: impl Fn(i64) -> Option<String>,
+    tz: &impl TimeZone,
+) -> Result<Quoted, Empty> {
+    let mut turns = build_turns(blocks);
+    let per_turn_posts = assign_posts_to_turns(&mut turns, posts);
+    let items = collect_items(&turns, &per_turn_posts, running, &fmt_time);
+
     let mut your_prompt = None;
     let mut time_notice = None;
-    let (start, n, empty) = match pick {
-        Pick::Last { n } => (0, *n, Empty::NoReplies),
+    let picked: Vec<Reply> = match pick {
+        Pick::Last { n } => {
+            if *n == 0 || items.is_empty() {
+                return Err(Empty::NoReplies);
+            }
+            let start = items.len().saturating_sub(*n);
+            items.into_iter().skip(start).map(|it| it.reply).collect()
+        }
         Pick::Since | Pick::Prev => {
             let back = usize::from(matches!(pick, Pick::Prev));
             let yours: Vec<usize> = turns
@@ -170,44 +529,51 @@ pub fn build_with_time(
             if yours.is_empty() {
                 return Err(Empty::NeverSpoke);
             }
-            let Some(&start) = yours.iter().rev().nth(back) else {
+            let Some(&start_turn) = yours.iter().rev().nth(back) else {
                 return Err(Empty::OnePrompt);
             };
-            your_prompt = Some(turns[start].prompt.clone());
-            (start, usize::MAX, Empty::NothingSince)
+            your_prompt = Some(turns[start_turn].prompt.clone());
+            let selected: Vec<Reply> = items
+                .into_iter()
+                .filter(|it| it.turn_idx >= start_turn)
+                .map(|it| it.reply)
+                .collect();
+            if selected.is_empty() {
+                return Err(Empty::NothingSince);
+            }
+            selected
         }
         Pick::After { id, inclusive } => {
-            let Some(pos) = turns
+            let Some(pos) = items
                 .iter()
-                .rposition(|t| t.reply_ids.iter().any(|rid| rid == id))
+                .rposition(|it| it.ids.iter().any(|rid| rid == id))
             else {
                 return Err(Empty::AnchorNotFound);
             };
             let start = if *inclusive { pos } else { pos + 1 };
-            (start, usize::MAX, Empty::NothingSince)
+            let selected: Vec<Reply> = items.into_iter().skip(start).map(|it| it.reply).collect();
+            if selected.is_empty() {
+                return Err(Empty::NothingSince);
+            }
+            selected
         }
         Pick::Time { .. } => {
             let resolved = resolved_time.expect("Pick::Time requires resolved_time");
-            let all_eligible: Vec<(usize, &Turn)> = turns
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| !t.reply.is_empty() && !t.is_compact)
-                .collect();
-            if all_eligible.is_empty() {
+            if items.is_empty() {
                 return Err(Empty::NoReplies);
             }
-            let Some(pos) = all_eligible
+            let Some(pos) = items
                 .iter()
-                .position(|(_, t)| t.created.is_some_and(|c| c >= resolved.secs))
+                .position(|it| it.reply.created.is_some_and(|c| c >= resolved.secs))
             else {
-                let latest = all_eligible
+                let latest = items
                     .iter()
-                    .filter_map(|(_, t)| t.created)
+                    .filter_map(|it| it.reply.created)
                     .max()
                     .and_then(&fmt_time);
                 return Err(Empty::NothingSinceTime { latest });
             };
-            let first_created = all_eligible[pos].1.created.expect("matched created");
+            let first_created = items[pos].reply.created.expect("matched created");
             if let Some(actual_local) = tz.local_minute(first_created)
                 && actual_local != resolved.local
             {
@@ -221,54 +587,20 @@ pub fn build_with_time(
                     resolved.display
                 ));
             }
-            (all_eligible[pos].0, usize::MAX, Empty::NoReplies)
+            items.into_iter().skip(pos).map(|it| it.reply).collect()
         }
     };
-    let eligible: Vec<(usize, &Turn)> = turns
-        .iter()
-        .enumerate()
-        .skip(start)
-        .filter(|(_, t)| !t.reply.is_empty() && !t.is_compact)
-        .collect();
-    let picked = &eligible[eligible.len().saturating_sub(n)..];
-    if picked.is_empty() {
-        return Err(empty);
-    }
 
-    let replies: Vec<Reply> = picked
-        .iter()
-        .map(|(idx, turn)| {
-            let in_progress = running && Some(*idx) == last_idx;
-            let mut label = turn.trigger.label();
-            if in_progress {
-                label.push_str(", in progress");
-            }
-            let mut header = String::from("# ");
-            if let Some(time) = turn.created.and_then(&fmt_time) {
-                header.push_str(&time);
-                header.push(' ');
-            }
-            header.push_str(&format!("({label})"));
-            Reply {
-                id: turn.reply_ids[0].clone(),
-                header,
-                text: turn.reply.join("\n\n"),
-                in_progress,
-                your_prompt: (turn.trigger == Trigger::You && !turn.is_compact)
-                    .then(|| turn.prompt.clone()),
-                created: turn.created,
-            }
-        })
-        .collect();
-    let text = replies
+    let count = picked.len();
+    let text = picked
         .iter()
         .map(|r| format!("{}\n{}", r.header, quote_lines(r.text.lines())))
         .collect::<Vec<_>>()
         .join("\n\n");
     Ok(Quoted {
         text,
-        count: picked.len(),
-        replies,
+        count,
+        replies: picked,
         your_prompt,
         time_notice,
     })
@@ -658,5 +990,401 @@ mod tests {
             ast("r3", 5),
         ];
         assert_eq!(count_since_last_prompt(&blocks), Some(3));
+    }
+
+    fn user_at(t: &str, c: i64) -> Block {
+        block(Kind::User, t, Some(c))
+    }
+
+    fn post(id: &str, text: &str, created_ms: i64) -> Post {
+        Post {
+            id: id.into(),
+            text: text.into(),
+            created_at: created_ms,
+        }
+    }
+
+    #[test]
+    fn posts_merge_into_turns_in_place_by_time_with_distinct_headers() {
+        let blocks = vec![
+            user_at("[sw wake run=r1 reason=mail] mail", 100),
+            ast("I posted one thing to Jonathan.", 110),
+            user_at("[sw wake run=r2 reason=silent] silent", 200),
+        ];
+        let posts = vec![
+            post("post_0", "before first user", 50_000),
+            post("post_1b", "second same-sec post", 105_500),
+            post("post_1a", "first same-sec post", 105_100),
+            post("post_after", "post after answer", 115_000),
+            post("post_silent", "post in silent wake", 205_000),
+        ];
+        let q = build_with_posts(
+            &blocks,
+            &posts,
+            &Pick::Last { n: 10 },
+            None,
+            false,
+            fmt,
+            &super::super::time::SystemTz,
+        )
+        .unwrap();
+        let summary: Vec<(&str, &str, &str)> = q
+            .replies
+            .iter()
+            .map(|r| (r.id.as_str(), r.header.as_str(), r.text.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("post_0", "# T50 (post)", "before first user"),
+                ("post_1a", "# T105 (post, wake: mail)", "first same-sec post"),
+                ("post_1b", "# T105 (post, wake: mail)", "second same-sec post"),
+                (
+                    "a_110_I posted one thing to Jonathan.",
+                    "# T110 (wake: mail)",
+                    "I posted one thing to Jonathan."
+                ),
+                ("post_after", "# T115 (post, wake: mail)", "post after answer"),
+                ("post_silent", "# T205 (post, wake: silent)", "post in silent wake"),
+            ]
+        );
+    }
+
+    #[test]
+    fn posts_work_with_since_prev_last_after_and_time() {
+        let blocks = vec![
+            user_at("first prompt", 100),
+            ast("ans1", 110),
+            user_at("second prompt", 200),
+            ast("ans2", 210),
+            user_at("[sw wake run=r reason=heartbeat] wake", 300),
+            ast("closing note", 310),
+        ];
+        let posts = vec![
+            post("post_1", "post under first prompt", 105_000),
+            post("post_2", "post under second prompt", 205_000),
+            post("post_wake", "Deploy of widget-api finished cleanly", 305_000),
+        ];
+        // Since: includes post_2 (carrying your_prompt), ans2, post_wake, closing note.
+        let since = build_with_posts(
+            &blocks,
+            &posts,
+            &Pick::Since,
+            None,
+            false,
+            fmt,
+            &super::super::time::SystemTz,
+        )
+        .unwrap();
+        assert_eq!(since.count, 4);
+        assert_eq!(since.replies[0].id, "post_2");
+        assert_eq!(since.replies[0].your_prompt.as_deref(), Some("second prompt"));
+        assert_eq!(since.replies[1].your_prompt, None);
+        assert_eq!(since.replies[2].id, "post_wake");
+        assert_eq!(since.replies[3].text, "closing note");
+        assert_eq!(count_since_last_prompt_with_posts(&blocks, &posts), Some(4));
+
+        // Prev: starts from first prompt -> all 6 items.
+        let prev = build_with_posts(
+            &blocks,
+            &posts,
+            &Pick::Prev,
+            None,
+            false,
+            fmt,
+            &super::super::time::SystemTz,
+        )
+        .unwrap();
+        assert_eq!(prev.count, 6);
+        assert_eq!(prev.replies[0].id, "post_1");
+
+        // Last { n: 2 }: post_wake + closing note.
+        let last2 = build_with_posts(
+            &blocks,
+            &posts,
+            &Pick::Last { n: 2 },
+            None,
+            false,
+            fmt,
+            &super::super::time::SystemTz,
+        )
+        .unwrap();
+        assert_eq!(last2.count, 2);
+        assert_eq!(last2.replies[0].id, "post_wake");
+
+        // After { id: "post_wake", inclusive: false } -> closing note only.
+        let after = build_with_posts(
+            &blocks,
+            &posts,
+            &Pick::After {
+                id: "post_wake".into(),
+                inclusive: false,
+            },
+            None,
+            false,
+            fmt,
+            &super::super::time::SystemTz,
+        )
+        .unwrap();
+        assert_eq!(after.count, 1);
+        assert_eq!(after.replies[0].text, "closing note");
+
+        // Time cutoff at 305 -> starts at post_wake.
+        let resolved = super::super::time::ResolvedTime {
+            secs: 305,
+            local: super::super::time::LocalMinute {
+                year: 1970,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 5,
+            },
+            had_date: false,
+            display: "00:05".into(),
+        };
+        let by_time = build_with_posts(
+            &blocks,
+            &posts,
+            &Pick::Time {
+                from: "00:05".into(),
+                to: None,
+            },
+            Some(&resolved),
+            false,
+            fmt,
+            &super::super::time::SystemTz,
+        )
+        .unwrap();
+        assert_eq!(by_time.count, 2);
+        assert_eq!(by_time.replies[0].id, "post_wake");
+    }
+
+    #[test]
+    fn posts_dedup_identical_text_and_never_mark_in_progress() {
+        let blocks = vec![
+            user_at("[sw wake run=r1 reason=mail] mail", 100),
+            block_id(Kind::Assistant, "msg_dup", "same text\n", Some(110)),
+            user_at("[sw wake run=r2 reason=live] live", 200),
+            block_id(Kind::Assistant, "msg_live", "still streaming", Some(210)),
+        ];
+        let posts = vec![
+            post("post_dup", "  same text ", 105_000),
+            post("post_dup", "duplicate id ignored", 106_000),
+            post("post_blank", "   \n ", 107_000),
+            post("post_live", "still streaming", 205_000),
+        ];
+
+        // Completed turn dedups identical text to one item (keeping post), while running turn
+        // keeps post (in_progress=false) AND streaming answer (in_progress=true).
+        let q = build_with_posts(
+            &blocks,
+            &posts,
+            &Pick::Last { n: 10 },
+            None,
+            true,
+            fmt,
+            &super::super::time::SystemTz,
+        )
+        .unwrap();
+        assert_eq!(q.count, 3);
+        assert_eq!(q.replies[0].id, "post_dup");
+        assert_eq!(q.replies[0].header, "# T105 (post, wake: mail)");
+        assert!(!q.replies[0].in_progress);
+        assert_eq!(q.replies[1].id, "post_live");
+        assert!(!q.replies[1].in_progress);
+        assert_eq!(q.replies[2].id, "msg_live");
+        assert!(q.replies[2].in_progress);
+
+        // Pick::After using the deduped assistant message id still resolves to post_dup's slot.
+        let after = build_with_posts(
+            &blocks,
+            &posts,
+            &Pick::After {
+                id: "msg_dup".into(),
+                inclusive: false,
+            },
+            None,
+            true,
+            fmt,
+            &super::super::time::SystemTz,
+        )
+        .unwrap();
+        assert_eq!(after.count, 2);
+        assert_eq!(after.replies[0].id, "post_live");
+    }
+
+    #[test]
+    fn untimestamped_live_user_prompt_assigns_pre_text_post_to_its_own_turn() {
+        // Reproduces live turns whose user block lacked `_meta.goose.created`:
+        // old turn (100/110), then untimestamped human prompt, post at 205, answer at 210.
+        let blocks = vec![
+            user_at("[sw wake run=r0 reason=mail] earlier", 100),
+            ast("old answer", 110),
+            user("what is up?"), // created: None
+            ast("final answer", 210),
+        ];
+        let posts = vec![post("post_live_1", "posted before text", 205_000)];
+
+        let since = build_with_posts(
+            &blocks,
+            &posts,
+            &Pick::Since,
+            None,
+            false,
+            fmt,
+            &super::super::time::SystemTz,
+        )
+        .unwrap();
+        assert_eq!(since.count, 2);
+        assert_eq!(since.replies[0].id, "post_live_1");
+        assert_eq!(since.replies[0].header, "# T205 (post, you)");
+        assert_eq!(since.replies[0].text, "posted before text");
+        assert_eq!(since.replies[1].text, "final answer");
+
+        // Same when the untimestamped turn has a post and no assistant text at all.
+        let blocks_silent = vec![
+            user_at("[sw wake run=r0 reason=mail] earlier", 100),
+            ast("old answer", 110),
+            user("what is up?"), // created: None, no assistant block
+        ];
+        let since_silent = build_with_posts(
+            &blocks_silent,
+            &posts,
+            &Pick::Since,
+            None,
+            false,
+            fmt,
+            &super::super::time::SystemTz,
+        )
+        .unwrap();
+        assert_eq!(since_silent.count, 1);
+        assert_eq!(since_silent.replies[0].id, "post_live_1");
+        assert_eq!(since_silent.replies[0].header, "# T205 (post, you)");
+    }
+
+    #[test]
+    fn mid_turn_quote_after_post_does_not_skip_closing_answer_on_quote_more() {
+        // Turn: pre-post text (110) -> post (120) -> mid-run /quote -> closing text (130) -> :quote more.
+        let wake = user_at("[sw wake run=r1 reason=heartbeat] wake", 100);
+        let pre = block_id(Kind::Assistant, "msg_pre", "Checking.", Some(110));
+        let post_mid = post("post_mid", "Update posted", 120_000);
+
+        // 1. Mid-turn quote while running (before closing text arrives).
+        let mid = build_with_posts(
+            &[wake.clone(), pre.clone()],
+            std::slice::from_ref(&post_mid),
+            &Pick::Last { n: 5 },
+            None,
+            true,
+            fmt,
+            &super::super::time::SystemTz,
+        )
+        .unwrap();
+        assert_eq!(mid.count, 2);
+        assert_eq!(mid.replies[0].id, "msg_pre");
+        assert_eq!(mid.replies[0].text, "Checking.");
+        assert_eq!(mid.replies[1].id, "post_mid");
+        assert!(!mid.replies[1].in_progress);
+        let anchor = mid.replies.last().unwrap().id.clone();
+        assert_eq!(anchor, "post_mid");
+
+        // 2. Closing text arrives at 130 (and test same-second 120 as well).
+        for close_ts in [130, 120] {
+            let close = block_id(
+                Kind::Assistant,
+                "msg_close",
+                "CLOSING needs you",
+                Some(close_ts),
+            );
+            let blocks = vec![wake.clone(), pre.clone(), close];
+
+            // Completed full quote has all three in exact chronological order.
+            let full = build_with_posts(
+                &blocks,
+                std::slice::from_ref(&post_mid),
+                &Pick::Last { n: 5 },
+                None,
+                false,
+                fmt,
+                &super::super::time::SystemTz,
+            )
+            .unwrap();
+            let texts: Vec<&str> = full.replies.iter().map(|r| r.text.as_str()).collect();
+            assert_eq!(texts, vec!["Checking.", "Update posted", "CLOSING needs you"]);
+
+            // :quote more anchored on post_mid returns the closing answer.
+            let more = build_with_posts(
+                &blocks,
+                std::slice::from_ref(&post_mid),
+                &Pick::After {
+                    id: anchor.clone(),
+                    inclusive: false,
+                },
+                None,
+                false,
+                fmt,
+                &super::super::time::SystemTz,
+            )
+            .unwrap();
+            assert_eq!(more.count, 1);
+            assert_eq!(more.replies[0].id, "msg_close");
+            assert_eq!(more.replies[0].text, "CLOSING needs you");
+        }
+    }
+
+    #[test]
+    fn queued_steer_with_early_timestamp_does_not_steal_earlier_turn_post() {
+        // Wake at 90, text at 105, post at 110, closing text at 115, then a queued steer
+        // stamped at 100 (before the post!) with reply at 120.
+        let blocks = vec![
+            user_at("[sw wake run=r1 reason=mail] wake", 90),
+            block_id(Kind::Assistant, "msg_pre", "Checking.", Some(105)),
+            block_id(Kind::Assistant, "msg_close", "Still needed.", Some(115)),
+            user_at("queued steer", 100),
+            block_id(Kind::Assistant, "msg_steer", "Steer reply.", Some(120)),
+        ];
+        let post_mid = post("post_mid", "Update posted", 110_000);
+
+        let full = build_with_posts(
+            &blocks,
+            std::slice::from_ref(&post_mid),
+            &Pick::Last { n: 10 },
+            None,
+            false,
+            fmt,
+            &super::super::time::SystemTz,
+        )
+        .unwrap();
+        let summary: Vec<(&str, &str)> = full
+            .replies
+            .iter()
+            .map(|r| (r.header.as_str(), r.text.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("# T105 (wake: mail)", "Checking."),
+                ("# T110 (post, wake: mail)", "Update posted"),
+                ("# T115 (wake: mail)", "Still needed."),
+                ("# T120 (you)", "Steer reply."),
+            ]
+        );
+
+        // :quote more anchored on post_mid must include both "Still needed." and "Steer reply.".
+        let more = build_with_posts(
+            &blocks,
+            std::slice::from_ref(&post_mid),
+            &Pick::After {
+                id: "post_mid".into(),
+                inclusive: false,
+            },
+            None,
+            false,
+            fmt,
+            &super::super::time::SystemTz,
+        )
+        .unwrap();
+        let more_texts: Vec<&str> = more.replies.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(more_texts, vec!["Still needed.", "Steer reply."]);
     }
 }

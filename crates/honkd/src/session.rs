@@ -2840,7 +2840,23 @@ impl Session {
                                 .map(|c| format!("synth_{c}"))
                                 .unwrap_or_else(|| format!("synth_{}", self.ids.next()))
                         });
-                    let mut synth_frame = json!({
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let mut meta = json!({
+                        "goose": {
+                            "created": now_secs
+                        }
+                    });
+                    if let Some(cid) = crid {
+                        meta["honk"] = json!({
+                            "source": {
+                                "client_req_id": cid
+                            }
+                        });
+                    }
+                    let synth_frame = json!({
                         "jsonrpc": "2.0",
                         "method": "session/update",
                         "params": {
@@ -2851,19 +2867,11 @@ impl Session {
                                 "content": {
                                     "type": "text",
                                     "text": user_text,
-                                }
+                                },
+                                "_meta": meta,
                             }
                         }
                     });
-                    if let Some(cid) = crid {
-                        synth_frame["params"]["update"]["_meta"] = json!({
-                            "honk": {
-                                "source": {
-                                    "client_req_id": cid
-                                }
-                            }
-                        });
-                    }
 
                     // Record first -> fan out stamped entry
                     let stamped = match self.log.append(vec![(None, synth_frame.clone())]) {
@@ -6198,6 +6206,7 @@ mod tests {
             quote_reads: Arc::new(tokio::sync::Semaphore::new(1)),
             quote_cache: Default::default(),
             quote_batch_bytes: crate::quote::trim::BATCH_BYTES,
+            quote_posts: None,
         });
 
         // Seeded from log::last_usage_frame
@@ -6434,6 +6443,7 @@ mod tests {
             quote_reads: Arc::new(tokio::sync::Semaphore::new(1)),
             quote_cache: Default::default(),
             quote_batch_bytes: crate::quote::trim::BATCH_BYTES,
+            quote_posts: None,
         });
 
         let session = Session {

@@ -130,6 +130,7 @@ pub struct Hub {
     pub quote_reads: Arc<tokio::sync::Semaphore>,
     pub quote_cache: Arc<std::sync::Mutex<crate::quote::AnswerCache>>,
     pub quote_batch_bytes: usize,
+    pub quote_posts: Option<crate::quote::posts::PostsClient>,
 }
 
 pub fn validate_swarm_args(args: &Args) -> anyhow::Result<()> {
@@ -370,6 +371,10 @@ impl Hub {
             None
         };
 
+        let quote_posts = args.swarm_pigeon_url.clone().map(|url| {
+            crate::quote::posts::PostsClient::new(url, args.swarm_pigeon_token_file.clone())
+        });
+
         let hub = Arc::new(Self {
             args,
             state,
@@ -400,6 +405,7 @@ impl Hub {
             )),
             quote_cache: Arc::new(std::sync::Mutex::new(Default::default())),
             quote_batch_bytes: crate::quote::trim::BATCH_BYTES,
+            quote_posts,
         });
 
         *hub.self_weak.write().unwrap() = Some(Arc::downgrade(&hub));
