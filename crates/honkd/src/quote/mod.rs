@@ -5,6 +5,7 @@
 //! `_honk/oneshot` call per batch). Wire types: `honk_wire::quote`. See docs/chat.md.
 
 pub mod pick;
+pub mod posts;
 pub mod time;
 pub mod trim;
 pub mod turns;
@@ -205,6 +206,34 @@ pub fn prepare_with_stats_and_time(
     fmt_time: impl Fn(i64) -> Option<String>,
     tz: &impl time::TimeZone,
 ) -> (Step, PickStats) {
+    prepare_with_posts(
+        blocks,
+        &[],
+        asked,
+        resolved_time,
+        full,
+        notes,
+        running,
+        batch_bytes,
+        fmt_time,
+        tz,
+    )
+}
+
+/// Like [`prepare_with_stats_and_time`], also merging delivered `./sw say` posts.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_posts(
+    blocks: &[turns::Block],
+    posts: &[posts::Post],
+    asked: Pick,
+    resolved_time: Option<&time::ResolvedTime>,
+    full: bool,
+    notes: Option<&str>,
+    running: bool,
+    batch_bytes: usize,
+    fmt_time: impl Fn(i64) -> Option<String>,
+    tz: &impl time::TimeZone,
+) -> (Step, PickStats) {
     let notes = notes.map(trim::split_notes).unwrap_or_default();
     let notes_count = notes.len();
     let is_after = matches!(asked, Pick::After { .. });
@@ -212,9 +241,10 @@ pub fn prepare_with_stats_and_time(
     let since_count = if suppress_skipped {
         None
     } else {
-        pick::count_since_last_prompt(blocks)
+        pick::count_since_last_prompt_with_posts(blocks, posts)
     };
-    let build = |p: &Pick| pick::build_with_time(blocks, p, resolved_time, running, &fmt_time, tz);
+    let build =
+        |p: &Pick| pick::build_with_posts(blocks, posts, p, resolved_time, running, &fmt_time, tz);
     let (result, used, note) = match build(&asked) {
         Err(pick::Empty::OnePrompt) => (
             build(&Pick::Since),
@@ -518,8 +548,50 @@ fn count_complete_eligible_turns(blocks: &[turns::Block]) -> usize {
     count
 }
 
+fn complete_eligible_count(blocks: &[turns::Block], posts: &[posts::Post]) -> usize {
+    let Some(first_user_pos) = blocks.iter().position(|b| b.kind == turns::Kind::User) else {
+        return 0;
+    };
+    let tail_blocks = &blocks[first_user_pos..];
+    if posts.is_empty() {
+        return count_complete_eligible_turns(tail_blocks);
+    }
+    let window_start = tail_blocks.iter().filter_map(|b| b.created).min();
+    let window_posts: Vec<posts::Post> = posts
+        .iter()
+        .filter(|p| window_start.is_none_or(|ws| p.created_secs() >= ws))
+        .cloned()
+        .collect();
+    pick::build_with_posts(
+        tail_blocks,
+        &window_posts,
+        &Pick::Last { n: usize::MAX },
+        None,
+        false,
+        |_| None,
+        &time::SystemTz,
+    )
+    .map_or(0, |q| q.count)
+}
+
+fn filter_posts_to_window(
+    posts: Vec<posts::Post>,
+    blocks: &[turns::Block],
+    has_more: bool,
+) -> Vec<posts::Post> {
+    if !has_more || posts.is_empty() {
+        return posts;
+    }
+    let window_start = blocks.iter().filter_map(|b| b.created).min();
+    posts
+        .into_iter()
+        .filter(|p| window_start.is_none_or(|ws| p.created_secs() >= ws))
+        .collect()
+}
+
 fn pick_needs_older(
     blocks: &[turns::Block],
+    posts: &[posts::Post],
     pick: &Pick,
     resolved_time: Option<&time::ResolvedTime>,
 ) -> bool {
@@ -540,10 +612,25 @@ fn pick_needs_older(
                 .count()
                 < 2
         }
-        Pick::Last { n } => count_complete_eligible_turns(blocks) < *n,
+        Pick::Last { n } => complete_eligible_count(blocks, posts) < *n,
         Pick::After { id, inclusive } => match blocks.iter().rposition(|b| b.id == *id) {
-            None => true,
             Some(pos) => *inclusive && !blocks[..pos].iter().any(|b| b.kind == turns::Kind::User),
+            None => match posts.iter().find(|p| p.id == *id) {
+                Some(post) => {
+                    let post_secs = post.created_secs();
+                    let has_older = blocks
+                        .iter()
+                        .any(|b| b.created.is_some_and(|c| c < post_secs));
+                    if !has_older {
+                        return true;
+                    }
+                    *inclusive
+                        && !blocks.iter().any(|b| {
+                            b.kind == turns::Kind::User && b.created.is_some_and(|c| c <= post_secs)
+                        })
+                }
+                None => true,
+            },
         },
         Pick::Time { .. } => {
             let Some(resolved) = resolved_time else {
@@ -551,7 +638,7 @@ fn pick_needs_older(
             };
             // If no eligible reply is loaded yet, keep paging so an empty-reply tail doesn't
             // misreport "no replies to quote" instead of naming the latest earlier reply.
-            if count_complete_eligible_turns(blocks) == 0 {
+            if complete_eligible_count(blocks, posts) == 0 {
                 return true;
             }
             // Need older pages until we see at least one block strictly older than `resolved.secs`
@@ -828,7 +915,48 @@ impl Hub {
                 _ = &mut cancel => return Err(QuoteError::Cancelled),
             }
         };
-        while meta.has_more && pick_needs_older(&blocks, &pick, resolved_time.as_ref()) {
+        let (posts, posts_warning) = match &self.quote_posts {
+            Some(client) => {
+                let fetched = tokio::select! {
+                    r = client.fetch(&sid, None) => r,
+                    _ = &mut cancel => return Err(QuoteError::Cancelled),
+                };
+                match fetched {
+                    Ok(p) => (p, None),
+                    Err(why) => {
+                        tracing::warn!(sessionId = %sid, error = %why, "failed to fetch ./sw say posts from pigeon");
+                        (
+                            Vec::new(),
+                            Some(format!(
+                                "could not fetch ./sw say posts ({why}); quote includes transcript answers only"
+                            )),
+                        )
+                    }
+                }
+            }
+            None => (Vec::new(), None),
+        };
+        if let Some(w) = &posts_warning
+            && matches!(&pick, Pick::After { id, .. } if id.starts_with("post_"))
+        {
+            let unmatched_notes = req
+                .notes
+                .as_deref()
+                .map(trim::split_notes)
+                .unwrap_or_default();
+            log.stats.notes_count = unmatched_notes.len();
+            return Ok(QuoteReply {
+                empty: Some(Empty::NothingSince),
+                notices: vec![
+                    "last quoted reply was a ./sw say post and pigeon is unavailable; run /quote to start fresh"
+                        .into(),
+                ],
+                warnings: vec![w.clone()],
+                unmatched_notes,
+                ..Default::default()
+            });
+        }
+        while meta.has_more && pick_needs_older(&blocks, &posts, &pick, resolved_time.as_ref()) {
             let Some(before) = meta.before.clone() else {
                 break;
             };
@@ -855,9 +983,11 @@ impl Hub {
                 break;
             }
         }
+        let posts = filter_posts_to_window(posts, &blocks, meta.has_more);
         let running = running_before || self.is_session_running(&sid);
-        let (step, stats) = prepare_with_stats_and_time(
+        let (step, stats) = prepare_with_posts(
             &blocks,
+            &posts,
             pick,
             resolved_time.as_ref(),
             req.full,
@@ -868,9 +998,16 @@ impl Hub {
             &time::SystemTz,
         );
         drop(blocks);
+        drop(posts);
         log.stats = stats;
+        let attach_posts_warning = |mut reply: QuoteReply| {
+            if let Some(w) = &posts_warning {
+                reply.warnings.push(w.clone());
+            }
+            reply
+        };
         let p = match step {
-            Step::Done(reply) => return Ok(reply),
+            Step::Done(reply) => return Ok(attach_posts_warning(reply)),
             Step::Trim(p) => p,
         };
         log.batches = p.batches.len();
@@ -890,7 +1027,7 @@ impl Hub {
         if let Some(answers) = cached.filter(|a| a.len() == p.batches.len()) {
             log.cached = true;
             let answers: Vec<_> = answers.into_iter().map(Ok).collect();
-            return Ok(finish(&p, &answers, true));
+            return Ok(attach_posts_warning(finish(&p, &answers, true)));
         }
         let system = if p.notes.is_empty() {
             trim::SYSTEM
@@ -943,7 +1080,7 @@ impl Hub {
         {
             c.put(p.key, answers.iter().cloned().map(Result::unwrap).collect());
         }
-        Ok(finish(&p, &answers, false))
+        Ok(attach_posts_warning(finish(&p, &answers, false)))
     }
 }
 
@@ -1565,21 +1702,25 @@ mod tests {
         // Leading orphan assistant reply is not counted as a complete turn when paging.
         assert!(pick_needs_older(
             &[ast("orphan", 1)],
+            &[],
             &Pick::Last { n: 1 },
             None
         ));
         assert!(pick_needs_older(
             std::slice::from_ref(&wake),
+            &[],
             &Pick::Since,
             None
         ));
         assert!(pick_needs_older(
             &[compact.clone(), ast("Compaction complete", 1)],
+            &[],
             &Pick::Since,
             None
         ));
         assert!(!pick_needs_older(
             std::slice::from_ref(&human),
+            &[],
             &Pick::Since,
             None
         ));
@@ -1587,11 +1728,13 @@ mod tests {
         // Prev needs at least two non-/compact human prompts.
         assert!(pick_needs_older(
             &[human.clone(), compact.clone()],
+            &[],
             &Pick::Prev,
             None
         ));
         assert!(!pick_needs_older(
             &[human.clone(), human.clone()],
+            &[],
             &Pick::Prev,
             None
         ));
@@ -1606,12 +1749,13 @@ mod tests {
             human.clone(),
             ast("answer", 4),
         ];
-        assert!(!pick_needs_older(&blocks, &Pick::Last { n: 2 }, None));
-        assert!(pick_needs_older(&blocks, &Pick::Last { n: 3 }, None));
+        assert!(!pick_needs_older(&blocks, &[], &Pick::Last { n: 2 }, None));
+        assert!(pick_needs_older(&blocks, &[], &Pick::Last { n: 3 }, None));
 
         // After { id } stops when the anchor block id is present (and for inclusive, has a preceding user block).
         assert!(!pick_needs_older(
             &blocks,
+            &[],
             &Pick::After {
                 id: "a_4".into(),
                 inclusive: false
@@ -1620,6 +1764,7 @@ mod tests {
         ));
         assert!(!pick_needs_older(
             &blocks,
+            &[],
             &Pick::After {
                 id: "a_4".into(),
                 inclusive: true
@@ -1628,6 +1773,7 @@ mod tests {
         ));
         assert!(pick_needs_older(
             &blocks,
+            &[],
             &Pick::After {
                 id: "a_missing".into(),
                 inclusive: false
@@ -1639,6 +1785,7 @@ mod tests {
         let orphan_anchor = vec![ast("tail_first", 99), human.clone(), ast("later", 100)];
         assert!(pick_needs_older(
             &orphan_anchor,
+            &[],
             &Pick::After {
                 id: "a_99".into(),
                 inclusive: true
@@ -1647,6 +1794,7 @@ mod tests {
         ));
         assert!(!pick_needs_older(
             &orphan_anchor,
+            &[],
             &Pick::After {
                 id: "a_99".into(),
                 inclusive: false
@@ -1674,10 +1822,55 @@ mod tests {
         // Oldest block is at secs=100; cutoff=100 still needs older (another reply in the same minute
         // or the user prompt for this turn could be on the previous page).
         let tail = vec![wake.clone(), ast("r1", 100), human.clone(), ast("r2", 200)];
-        assert!(pick_needs_older(&tail, &t_pick, Some(&resolved_at(100))));
-        assert!(pick_needs_older(&tail, &t_pick, Some(&resolved_at(50))));
+        assert!(pick_needs_older(
+            &tail,
+            &[],
+            &t_pick,
+            Some(&resolved_at(100))
+        ));
+        assert!(pick_needs_older(
+            &tail,
+            &[],
+            &t_pick,
+            Some(&resolved_at(50))
+        ));
         // Once we have a block at secs=100 < cutoff=150, no older page is needed.
-        assert!(!pick_needs_older(&tail, &t_pick, Some(&resolved_at(150))));
+        assert!(!pick_needs_older(
+            &tail,
+            &[],
+            &t_pick,
+            Some(&resolved_at(150))
+        ));
+
+        // Post anchor in After { id } pages until blocks reach strictly before post.created_secs().
+        let p = posts::Post {
+            id: "post_1".into(),
+            text: "posted".into(),
+            created_at: 150_000,
+        };
+        assert!(!pick_needs_older(
+            &tail,
+            std::slice::from_ref(&p),
+            &Pick::After {
+                id: "post_1".into(),
+                inclusive: false
+            },
+            None
+        ));
+        let p_old = posts::Post {
+            id: "post_old".into(),
+            text: "older".into(),
+            created_at: 50_000,
+        };
+        assert!(pick_needs_older(
+            &tail,
+            std::slice::from_ref(&p_old),
+            &Pick::After {
+                id: "post_old".into(),
+                inclusive: false
+            },
+            None
+        ));
     }
 
     #[test]
