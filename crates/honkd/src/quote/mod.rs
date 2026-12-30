@@ -243,9 +243,8 @@ pub fn prepare_with_posts(
     } else {
         pick::count_since_last_prompt_with_posts(blocks, posts)
     };
-    let build = |p: &Pick| {
-        pick::build_with_posts(blocks, posts, p, resolved_time, running, &fmt_time, tz)
-    };
+    let build =
+        |p: &Pick| pick::build_with_posts(blocks, posts, p, resolved_time, running, &fmt_time, tz);
     let (result, used, note) = match build(&asked) {
         Err(pick::Empty::OnePrompt) => (
             build(&Pick::Since),
@@ -627,8 +626,7 @@ fn pick_needs_older(
                     }
                     *inclusive
                         && !blocks.iter().any(|b| {
-                            b.kind == turns::Kind::User
-                                && b.created.is_some_and(|c| c <= post_secs)
+                            b.kind == turns::Kind::User && b.created.is_some_and(|c| c <= post_secs)
                         })
                 }
                 None => true,
@@ -1824,10 +1822,25 @@ mod tests {
         // Oldest block is at secs=100; cutoff=100 still needs older (another reply in the same minute
         // or the user prompt for this turn could be on the previous page).
         let tail = vec![wake.clone(), ast("r1", 100), human.clone(), ast("r2", 200)];
-        assert!(pick_needs_older(&tail, &[], &t_pick, Some(&resolved_at(100))));
-        assert!(pick_needs_older(&tail, &[], &t_pick, Some(&resolved_at(50))));
+        assert!(pick_needs_older(
+            &tail,
+            &[],
+            &t_pick,
+            Some(&resolved_at(100))
+        ));
+        assert!(pick_needs_older(
+            &tail,
+            &[],
+            &t_pick,
+            Some(&resolved_at(50))
+        ));
         // Once we have a block at secs=100 < cutoff=150, no older page is needed.
-        assert!(!pick_needs_older(&tail, &[], &t_pick, Some(&resolved_at(150))));
+        assert!(!pick_needs_older(
+            &tail,
+            &[],
+            &t_pick,
+            Some(&resolved_at(150))
+        ));
 
         // Post anchor in After { id } pages until blocks reach strictly before post.created_secs().
         let p = posts::Post {

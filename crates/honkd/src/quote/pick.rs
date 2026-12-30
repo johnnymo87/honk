@@ -174,7 +174,11 @@ fn assign_posts_to_turns(turns: &mut Vec<Turn>, posts: &[Post]) -> Vec<Vec<Post>
     if valid.is_empty() {
         return vec![Vec::new(); turns.len()];
     }
-    valid.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    valid.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let starts = effective_turn_starts(turns);
     let any_timestamped = starts.iter().any(Option::is_some);
@@ -1037,15 +1041,31 @@ mod tests {
             summary,
             vec![
                 ("post_0", "# T50 (post)", "before first user"),
-                ("post_1a", "# T105 (post, wake: mail)", "first same-sec post"),
-                ("post_1b", "# T105 (post, wake: mail)", "second same-sec post"),
+                (
+                    "post_1a",
+                    "# T105 (post, wake: mail)",
+                    "first same-sec post"
+                ),
+                (
+                    "post_1b",
+                    "# T105 (post, wake: mail)",
+                    "second same-sec post"
+                ),
                 (
                     "a_110_I posted one thing to Jonathan.",
                     "# T110 (wake: mail)",
                     "I posted one thing to Jonathan."
                 ),
-                ("post_after", "# T115 (post, wake: mail)", "post after answer"),
-                ("post_silent", "# T205 (post, wake: silent)", "post in silent wake"),
+                (
+                    "post_after",
+                    "# T115 (post, wake: mail)",
+                    "post after answer"
+                ),
+                (
+                    "post_silent",
+                    "# T205 (post, wake: silent)",
+                    "post in silent wake"
+                ),
             ]
         );
     }
@@ -1063,7 +1083,11 @@ mod tests {
         let posts = vec![
             post("post_1", "post under first prompt", 105_000),
             post("post_2", "post under second prompt", 205_000),
-            post("post_wake", "Deploy of widget-api finished cleanly", 305_000),
+            post(
+                "post_wake",
+                "Deploy of widget-api finished cleanly",
+                305_000,
+            ),
         ];
         // Since: includes post_2 (carrying your_prompt), ans2, post_wake, closing note.
         let since = build_with_posts(
@@ -1078,7 +1102,10 @@ mod tests {
         .unwrap();
         assert_eq!(since.count, 4);
         assert_eq!(since.replies[0].id, "post_2");
-        assert_eq!(since.replies[0].your_prompt.as_deref(), Some("second prompt"));
+        assert_eq!(
+            since.replies[0].your_prompt.as_deref(),
+            Some("second prompt")
+        );
         assert_eq!(since.replies[1].your_prompt, None);
         assert_eq!(since.replies[2].id, "post_wake");
         assert_eq!(since.replies[3].text, "closing note");
@@ -1310,7 +1337,10 @@ mod tests {
             )
             .unwrap();
             let texts: Vec<&str> = full.replies.iter().map(|r| r.text.as_str()).collect();
-            assert_eq!(texts, vec!["Checking.", "Update posted", "CLOSING needs you"]);
+            assert_eq!(
+                texts,
+                vec!["Checking.", "Update posted", "CLOSING needs you"]
+            );
 
             // :quote more anchored on post_mid returns the closing answer.
             let more = build_with_posts(

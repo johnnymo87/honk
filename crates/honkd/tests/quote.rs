@@ -1139,8 +1139,18 @@ async fn quote_pages_older_history_with_posts_and_filters_unloaded_posts() {
                 "_meta": { "goose": { "created": created } } } } })
     };
     let frames = [
-        chunk("user_message_chunk", "u_cur", "current prompt", 1_798_650_000),
-        chunk("agent_message_chunk", "a_cur", "current answer", 1_798_650_100),
+        chunk(
+            "user_message_chunk",
+            "u_cur",
+            "current prompt",
+            1_798_650_000,
+        ),
+        chunk(
+            "agent_message_chunk",
+            "a_cur",
+            "current answer",
+            1_798_650_100,
+        ),
     ];
     let mut out = json!({
         "epoch": 1,
@@ -1359,7 +1369,10 @@ async fn live_prompt_stamps_created_so_pre_text_post_joins_its_turn() {
     let replies = res["result"]["replies"].as_array().unwrap();
     assert_eq!(replies.len(), 2, "{res}");
     assert!(
-        replies[0]["header"].as_str().unwrap().ends_with(" (post, you)"),
+        replies[0]["header"]
+            .as_str()
+            .unwrap()
+            .ends_with(" (post, you)"),
         "{}",
         replies[0]["header"]
     );

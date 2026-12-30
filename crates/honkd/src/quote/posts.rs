@@ -53,7 +53,11 @@ impl PostsClient {
     /// Fetches delivered posts for `session_id` (goose native session id or pigeon `gse_...` id).
     /// Returns `Err` with a concise human-readable reason if pigeon is unreachable, returns a
     /// non-200 status (including 404 on an older pigeon without the route), or returns invalid JSON.
-    pub async fn fetch(&self, session_id: &str, since_ms: Option<i64>) -> Result<Vec<Post>, String> {
+    pub async fn fetch(
+        &self,
+        session_id: &str,
+        since_ms: Option<i64>,
+    ) -> Result<Vec<Post>, String> {
         let mut url = format!("{}/goose/sessions/{session_id}/posts", self.base_url);
         if let Some(ms) = since_ms {
             url.push_str(&format!("?since_ms={ms}"));
@@ -142,7 +146,10 @@ mod tests {
         std::fs::write(&tok, "secret-token\n").unwrap();
 
         let client = PostsClient::new(url, Some(tok));
-        let posts = client.fetch("20261104_3", Some(1_798_656_000_000)).await.unwrap();
+        let posts = client
+            .fetch("20261104_3", Some(1_798_656_000_000))
+            .await
+            .unwrap();
         assert_eq!(
             posts,
             vec![Post {
@@ -183,6 +190,9 @@ mod tests {
         drop(listener);
         let dead = PostsClient::new(format!("http://{dead_addr}"), None);
         let err = dead.fetch("any", None).await.unwrap_err();
-        assert!(err.contains("unreachable") || err.contains("failed"), "{err}");
+        assert!(
+            err.contains("unreachable") || err.contains("failed"),
+            "{err}"
+        );
     }
 }
